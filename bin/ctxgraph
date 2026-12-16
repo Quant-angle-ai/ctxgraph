@@ -1,0 +1,35 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+import * as g from '../lib/graph.mjs';
+const [cmd, ...rest] = process.argv.slice(2);
+const flags = {}, pos = [];
+for (let i = 0; i < rest.length; i++) { const a = rest[i]; if (a.startsWith('--')) { const k = a.slice(2); const nx = rest[i + 1]; if (nx === undefined || nx.startsWith('--')) flags[k] = true; else { flags[k] = nx; i++; } } else pos.push(a); }
+const out = (o) => console.log(JSON.stringify(o, null, flags.pretty ? 2 : 0));
+const readStdin = async () => { let s = ''; for await (const c of process.stdin) s += c; return s; };
+try {
+  if (cmd === 'add') {
+    // add --kind K --title T [--body B | stdin] [--project P] [--slug S] [--id ID] [--source S] [--meta JSON] [--no-embed]
+    const body = flags.body ?? (process.stdin.isTTY ? '' : await readStdin());
+    const r = g.addNode({ id: flags.id, kind: flags.kind, slug: flags.slug, project: flags.project, title: flags.title, body, source: flags.source, meta: flags.meta ? JSON.parse(flags.meta) : null });
+    if (!flags['no-embed'] && r.action !== 'unchanged') r.embedding = await g.embedPending({ limit: 20 });
+    out(r);
+  } else if (cmd === 'link') { out(g.addEdge(pos[0], pos[1], pos[2] || flags.rel, { weight: flags.weight ? +flags.weight : 1 }));
+  } else if (cmd === 'recall') {
+    out(await g.recall(pos.join(' ') || flags.q, { project: flags.project, budget_tokens: flags.budget ? +flags.budget : 2000, kinds: flags.kinds?.split(','), forceFtsOnly: !!flags['fts-only'] }));
+  } else if (cmd === 'embed') out(await g.embedPending({ limit: flags.limit ? +flags.limit : 1000 }));
+  else if (cmd === 'stats') out(await g.stats({ probe: !flags['no-probe'] }));
+  else if (cmd === 'gc') out(g.gc({ apply: !!flags.apply, olderThanDays: flags['older-than-days'] ? +flags['older-than-days'] : undefined, kinds: flags.kinds?.split(',') }));
+  else { console.error('usage: ctxgraph add|link|recall|embed|stats|gc  (JSON out; --pretty)'); process.exit(2); }
+} catch (e) { out({ state: e.state || 'error', error: e.message }); process.exit(1); }

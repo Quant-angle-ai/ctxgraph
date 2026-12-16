@@ -1,0 +1,61 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+import * as P from '../lib/profile.mjs';
+import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const [cmd, ...rest] = process.argv.slice(2);
+const flags = {}, pos = [];
+for (let i = 0; i < rest.length; i++) { const a = rest[i]; if (a.startsWith('--')) { const k = a.slice(2), nx = rest[i + 1]; if (nx === undefined || nx.startsWith('--')) flags[k] = true; else { flags[k] = nx; i++; } } else pos.push(a); }
+const [proj, ref] = pos;
+const line = (r) => `${r.id}  ${r.state.padEnd(9)} ${r.pinned ? '*' : ' '} [${P.tagOf(r)}] c=${(+r.confidence).toFixed(2)} ev=${r.evidence.length}  ${r.text}`;
+const need = (v, what) => { if (!v) { console.error(`usage: ctxgraph-profile ${cmd} <project>${what}`); process.exit(2); } };
+async function stdin() { let s = ''; for await (const c of process.stdin) s += c; return s.trim(); }
+try {
+  if (cmd === 'list') {
+    if (!proj) for (const r of P.listProfiles()) console.log(`${r.project.padEnd(16)} rules=${r.rules} candidates=${r.candidates} disabled=${r.disabled} pinned=${r.pinned}`);
+    else for (const r of P.getProfile(proj).rules) console.log(line(r));
+  } else if (cmd === 'show') {
+    need(proj, ' [rule]'); const p = P.getProfile(proj);
+    if (!p.exists) { console.error('no profile for ' + p.project); process.exit(1); }
+    const rs = ref ? p.rules.filter((r) => r.id.startsWith(ref)) : p.rules;
+    for (const r of rs) {
+      console.log(line(r));
+      console.log(`    origin=${r.origin} kind=${r.kind} created=${r.created_at} updated=${r.updated_at}${r.phrasing ? ' phrasing=' + r.phrasing : ''}${r.owner_touched ? ' owner_touched' : ''}${r.edited_from_learned ? ' (was learned)' : ''}`);
+      console.log(`    learned-from: ${r.evidence.join(', ') || '(none - owner-written)'}`);
+      for (const h of r.history || []) console.log(`    history ${h.at}: was "${h.prev_text}" (${h.prev_origin})`);
+    }
+    for (const c of p.conflicts.filter((x) => x.status === 'open')) console.log(`CONFLICT ${c.id}: owner rule ${c.owner_rule} vs learned "${c.proposed_text}" ev=${c.evidence.join(',')}  -> resolve ${p.project} ${c.id} keep-owner|accept`);
+  } else if (cmd === 'add') { need(proj, ' "text" [--kind K] [--pin]'); const t = pos.slice(1).join(' ') || await stdin(); console.log(line(P.addRule(proj, t, { kind: flags.kind, pinned: !!flags.pin }))); }
+  else if (cmd === 'edit') {
+    need(proj && ref, ' <rule> [--text T | stdin | $EDITOR]'); let t = flags.text;
+    if (!t && !process.stdin.isTTY) t = await stdin();
+    if (!t) { const r = P.getProfile(proj).rules.find((x) => x.id.startsWith(ref)); if (!r) throw new Error('no such rule'); const f = join(mkdtempSync(join(tmpdir(), 'cgp-')), 'rule.txt'); writeFileSync(f, r.text); spawnSync(process.env.EDITOR || 'vi', [f], { stdio: 'inherit' }); t = readFileSync(f, 'utf8').trim(); }
+    console.log(line(P.editRule(proj, ref, t)));
+  } else if (cmd === 'pin') { need(proj && ref, ' <rule>'); console.log(line(P.setPinned(proj, ref, true))); }
+  else if (cmd === 'unpin') { need(proj && ref, ' <rule>'); console.log(line(P.setPinned(proj, ref, false))); }
+  else if (cmd === 'disable') { need(proj && ref, ' <rule>'); console.log(line(P.setDisabled(proj, ref, true))); }
+  else if (cmd === 'enable') { need(proj && ref, ' <rule>'); console.log(line(P.setDisabled(proj, ref, false))); }
+  else if (cmd === 'promote') { need(proj && ref, ' <rule>'); console.log(line(P.promote(proj, ref))); }
+  else if (cmd === 'demote') { need(proj && ref, ' <rule>'); console.log(line(P.demote(proj, ref))); }
+  else if (cmd === 'resolve') { need(proj && ref && pos[2], ' <conflict> keep-owner|accept'); console.log(JSON.stringify(P.resolveConflict(proj, ref, pos[2]))); }
+  else if (cmd === 'render') { need(proj, ' [--budget N]'); const r = P.renderProfile(proj, flags.budget ? +flags.budget : P.DEFAULT_BUDGET); console.log(r.text); console.error(`# tokens=${r.tokens}/${r.budget} included=${r.included.length} omitted=${r.omitted} pinned_overflow=${r.pinned_overflow}`); }
+  else if (cmd === 'seed') console.log(JSON.stringify(P.seed({ dry: !!flags['dry-run'] }), null, 1));
+  else if (cmd === 'learn') {
+    const ps = flags.all ? P.listProfiles().map((x) => x.project) : [proj]; need(ps[0], ' | --all [--dry-run] [--no-llm]');
+    for (const p of ps) console.log(JSON.stringify(await P.learn(p, { dry: !!flags['dry-run'], llm: !flags['no-llm'] })));
+  } else { console.error('usage: ctxgraph-profile list|show|add|edit|pin|unpin|disable|enable|promote|demote|resolve|render|seed|learn <project> [rule]'); process.exit(2); }
+} catch (e) { console.error(`${e.state || 'error'}: ${e.message}`); process.exit(1); }

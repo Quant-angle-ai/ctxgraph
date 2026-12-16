@@ -1,0 +1,19 @@
+{
+ "aliases": { "web": "web-app", "frontend": "web-app", "api": "api-server" },
+ "feedback_map": {
+  "global": ["prefers_small_prs", "always_run_tests_first"],
+  "web-app": ["prefers_accessible_markup"],
+  "api-server": ["prefers_small_prs"]
+ },
+ "lesson_map": {
+  "web-app": ["cache_invalidation_bug"],
+  "api-server": ["migration_rollback_trap", "staging_db_is_shared"]
+ },
+ "context_kind": ["staging_db_is_shared"],
+ "memory_dir": "~/.claude/memory",
+ "standing_orders": "~/.claude/STANDING-ORDERS.md",
+ "standing_orders_project": "web-app",
+ "unmapped_note": "optional free-text note shown in seed reports",
+ "standing_orders_id_prefix": "standing-",
+ "llm": "/path/to/llm-route.mjs"
+}

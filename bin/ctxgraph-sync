@@ -1,0 +1,23 @@
+#!/bin/sh
+# Copyright 2026 Quantangle
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Re-install ctxgraph from its repo into the stable path the hooks use.
+# Default source = the checkout this script lives in (symlinks followed); override with CTXGRAPH_SRC.
+SELF="$0"; while [ -L "$SELF" ]; do T=$(readlink "$SELF"); case "$T" in /*) SELF="$T";; *) SELF="$(dirname "$SELF")/$T";; esac; done
+SRC="${CTXGRAPH_SRC:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+DST="$HOME/.claude/ctxgraph/app"
+[ -f "$SRC/lib/graph.mjs" ] || { echo "ctxgraph-sync: no repo at $SRC (set CTXGRAPH_SRC)"; exit 1; }
+rsync -a --delete --exclude .git "$SRC/" "$DST/" || exit 1
+chmod +x "$DST"/bin/* 2>/dev/null
+echo "ctxgraph-sync: $DST <- $SRC ($(cd "$SRC" && git rev-parse --short HEAD 2>/dev/null || echo nogit))"

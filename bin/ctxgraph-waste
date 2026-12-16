@@ -1,0 +1,103 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-waste: where did tokens go? Scans ~/.claude/projects/*/*.jsonl (and subagent dirs).
+// usage: ctxgraph-waste [--days 7] [--since ISO] [--until ISO] [--threshold 60000] [--top 8] [--json] [--dir DIR]
+import { readdirSync, statSync, createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+
+const a = process.argv.slice(2), f = {};
+for (let i = 0; i < a.length; i++) if (a[i].startsWith('--')) { const n = a[i + 1]; if (n === undefined || n.startsWith('--')) f[a[i].slice(2)] = true; else { f[a[i].slice(2)] = n; i++; } }
+const dir = f.dir || join(homedir(), '.claude', 'projects');
+const until = f.until ? Date.parse(f.until) : Date.now();
+const since = f.since ? Date.parse(f.since) : until - (+f.days || 7) * 864e5;
+const TH = +f.threshold || 60000, TOP = +f.top || 8;
+const tok = (b) => Math.ceil(b / 4);   // same 4 bytes/token estimate as ctxgraph.estimateTokens
+
+function* walk(d) { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) yield* walk(p); else if (e.name.endsWith('.jsonl')) yield p; } }
+const bump = (m, k, ...v) => { const o = m.get(k) || [0, 0, 0]; v.forEach((x, i) => o[i] += x); m.set(k, o); };
+
+const usage = { input: 0, cache_creation: 0, output: 0, cache_read: 0 };
+const toolCalls = new Map(), byProject = new Map(), byTool = new Map(), reread = new Map(), rereadTail = new Map();
+const seenMsg = new Set(); const big = [];
+let totalBytes = 0, totalResults = 0;
+
+// raw transcript bytes of the result (JSON-serialised when block array), i.e. what the harness stored; includes base64 images
+const text = (c) => typeof c === 'string' ? c : JSON.stringify(c ?? '');
+
+for (const file of walk(dir)) {
+  if (statSync(file).mtimeMs < since) continue;
+  const proj = file.slice(dir.length + 1).split('/')[0];
+  const uses = new Map();
+  const rl = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (line.length < 20) continue;
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    const ts = Date.parse(o.timestamp); if (!(ts >= since && ts <= until)) continue;
+    const m = o.message; if (!m || !Array.isArray(m.content) && o.type !== 'assistant') continue;
+    if (o.type === 'assistant' && m.usage) {
+      const key = m.id + ':' + (o.requestId || ''); if (!seenMsg.has(key)) { seenMsg.add(key); const u = m.usage;
+        usage.input += u.input_tokens || 0; usage.cache_creation += u.cache_creation_input_tokens || 0; usage.output += u.output_tokens || 0; usage.cache_read += u.cache_read_input_tokens || 0; }
+    }
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type === 'tool_use') {
+        uses.set(b.id, { name: b.name, input: b.input }); bump(toolCalls, b.name, 1);
+        if (b.name === 'Read' && b.input?.file_path) { const p = b.input.file_path; bump(reread, p, 1);
+          bump(rereadTail, p.split('/').slice(-4).join('/'), 1); }
+      } else if (b.type === 'tool_result') {
+        const bytes = Buffer.byteLength(text(b.content)); const u = uses.get(b.tool_use_id);
+        const name = u?.name || '?'; totalBytes += bytes; totalResults++;
+        bump(byProject, proj, bytes, 1); bump(byTool, name, bytes, 1);
+        if (bytes > TH) big.push({ img: Array.isArray(b.content) && b.content.some(x => x && x.type === 'image'), day: o.timestamp.slice(0,10), proj, tool: name, bytes, cmd: String(u?.input?.command || u?.input?.file_path || u?.input?.pattern || '').slice(0, 90) });
+      }
+    }
+  }
+}
+const bigBytes = big.reduce((s, x) => s + x.bytes, 0);
+const imgBig = big.filter(x => x.img), imgBytes = imgBig.reduce((s, x) => s + x.bytes, 0);
+const bigByProj = new Map(); big.forEach(x => bump(bigByProj, x.proj, x.bytes, 1));
+const top = (m, n, by = 0) => [...m].sort((x, y) => y[1][by] - x[1][by]).slice(0, n);
+const rr = (m) => top(m, TOP).filter(x => x[1][0] > 1);
+const res = {
+  window: { since: new Date(since).toISOString(), until: new Date(until).toISOString() },
+  billable_tokens: { input: usage.input, cache_creation: usage.cache_creation, output: usage.output, total: usage.input + usage.cache_creation + usage.output, cache_read: usage.cache_read },
+  tool_results: { count: totalResults, bytes: totalBytes, est_tokens: tok(totalBytes) },
+  oversize: { image_results: imgBig.length, image_bytes: imgBytes, threshold_bytes: TH, count: big.length, bytes: bigBytes, est_tokens: tok(bigBytes), pct_of_result_bytes: +(100 * bigBytes / totalBytes).toFixed(1),
+    by_project: top(bigByProj, TOP).map(([p, v]) => ({ project: p, count: v[1], bytes: v[0] })),
+    biggest: big.sort((x, y) => y.bytes - x.bytes).slice(0, TOP) },
+  oversize_by_day: Object.fromEntries([...big.reduce((m, x) => m.set(x.day, (m.get(x.day) || 0) + 1), new Map())].sort()),
+  by_project: top(byProject, TOP).map(([p, v]) => ({ project: p, bytes: v[0], results: v[1], est_tokens: tok(v[0]) })),
+  by_tool_bytes: top(byTool, TOP).map(([t, v]) => ({ tool: t, bytes: v[0], results: v[1], est_tokens: tok(v[0]) })),
+  tool_calls: top(toolCalls, TOP).map(([t, v]) => ({ tool: t, calls: v[0] })),
+  reread_exact_path: rr(reread).map(([p, v]) => ({ path: p, reads: v[0] })),
+  reread_across_worktrees: rr(rereadTail).map(([p, v]) => ({ path_tail: p, reads: v[0] })),
+};
+if (f.json) { console.log(JSON.stringify(res, null, 2)); process.exit(0); }
+const n = (x) => x.toLocaleString('en-US'), M = (x) => (x / 1e6).toFixed(1) + 'M';
+console.log(`ctxgraph-waste  ${res.window.since.slice(0, 16)} -> ${res.window.until.slice(0, 16)}`);
+const b = res.billable_tokens;
+console.log(`billable tokens: ${M(b.total)} (input ${M(b.input)} + cache-creation ${M(b.cache_creation)} + output ${M(b.output)}); cache reads ${(b.cache_read / 1e9).toFixed(2)}B`);
+console.log(`tool results: ${n(totalResults)}  ${n(totalBytes)} bytes ~ ${M(res.tool_results.est_tokens)} tokens`);
+console.log(`OVERSIZE (> ${n(TH)} bytes): ${big.length} results = ${n(bigBytes)} bytes ~ ${M(res.oversize.est_tokens)} tokens (${res.oversize.pct_of_result_bytes}% of result bytes)`);
+console.log(`  of which image/screenshot results (base64, billed as image tokens not bytes/4; hook passes them through): ${imgBig.length} = ${n(imgBytes)} B; text results: ${big.length - imgBig.length} = ${n(bigBytes - imgBytes)} B`);
+for (const x of res.oversize.by_project) console.log(`  ${String(x.count).padStart(4)} in ${x.project}  (${n(x.bytes)} B)`);
+console.log('biggest:'); for (const x of res.oversize.biggest) console.log(`  ${n(x.bytes).padStart(11)} B  ${x.tool}  ${x.cmd.replace(/\s+/g, ' ')}`);
+console.log('by project (result bytes):'); for (const x of res.by_project) console.log(`  ${M(x.est_tokens).padStart(7)} tok  ${n(x.results).padStart(6)} results  ${x.project}`);
+console.log('by tool (result bytes):'); for (const x of res.by_tool_bytes) console.log(`  ${M(x.est_tokens).padStart(7)} tok  ${n(x.results).padStart(6)} results  ${x.tool}`);
+console.log('tool calls: ' + res.tool_calls.map(x => `${x.tool} ${n(x.calls)}`).join(', '));
+console.log('re-reads (exact path):'); for (const x of res.reread_exact_path) console.log(`  ${String(x.reads).padStart(3)}x ${x.path}`);
+console.log('re-reads (same file across worktrees, last 4 path segments):'); for (const x of res.reread_across_worktrees) console.log(`  ${String(x.reads).padStart(3)}x ${x.path_tail}`);

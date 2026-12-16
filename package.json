@@ -1,0 +1,30 @@
+{
+  "name": "ctxgraph",
+  "version": "0.1.0",
+  "description": "Local-first context-memory graph for Claude Code: SQLite + FTS5 recall injected per prompt, oversize tool results capped and spilled to disk.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Quant-angle-ai/ctxgraph.git"
+  },
+  "homepage": "https://github.com/Quant-angle-ai/ctxgraph",
+  "bugs": {
+    "url": "https://github.com/Quant-angle-ai/ctxgraph/issues"
+  },
+  "bin": {
+    "ctxgraph": "bin/ctxgraph",
+    "ctxgraph-profile": "bin/ctxgraph-profile",
+    "ctxgraph-waste": "bin/ctxgraph-waste",
+    "ctxgraph-doctor": "bin/ctxgraph-doctor",
+    "ctxgraph-sync": "bin/ctxgraph-sync",
+    "ctxgraph-backfill": "bin/ctxgraph-backfill"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "lib/graph.mjs"
+}

@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-doctor — is the memory layer actually wired into every Claude session?
+// Every check reports a NAMED state. "unknown" is never printed as "ok".
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const H = homedir();
+const APP = join(H, '.claude', 'ctxgraph', 'app');
+const DB = process.env.CTXGRAPH_DB || join(H, '.claude', 'ctxgraph', 'graph.db');
+const LOG = join(H, '.claude', 'ctxgraph', 'hook.log');
+let bad = 0;
+const line = (state, name, detail) => {
+  const tag = { ok: '  ok  ', warn: ' warn ', fail: ' FAIL ', unknown: 'unknwn' }[state] || state;
+  if (state === 'fail') bad++;
+  console.log(`[${tag}] ${name}${detail ? ' — ' + detail : ''}`);
+};
+
+// 1. the stable app the hooks point at
+if (existsSync(join(APP, 'hooks', 'inject.mjs')) && existsSync(join(APP, 'lib', 'graph.mjs')))
+  line('ok', 'app installed', APP);
+else line('fail', 'app missing', `${APP} — run ctxgraph-sync`);
+
+// 2. hooks registered in USER settings (applies to every session, incl. new ones)
+try {
+  const s = JSON.parse(readFileSync(join(H, '.claude', 'settings.json'), 'utf8'));
+  const all = Object.entries(s.hooks || {}).flatMap(([ev, groups]) =>
+    groups.flatMap((g) => (g.hooks || []).map((h) => ({ ev, cmd: h.command || '', to: h.timeout })))
+  );
+  const inj = all.find((h) => h.cmd.includes('inject.mjs'));
+  const trim = all.find((h) => h.cmd.includes('trim.mjs'));
+  for (const [nm, h] of [['recall hook (UserPromptSubmit)', inj], ['trim hook (PostToolUse)', trim]]) {
+    if (!h) line('fail', nm, 'not registered in ~/.claude/settings.json');
+    else if (!h.cmd.includes(APP)) line('warn', nm, `points outside the stable app: ${h.cmd}`);
+    else line('ok', nm, `timeout ${h.to}s`);
+  }
+  const env = s.env || {};
+  line('ok', 'hook budget', `CTXGRAPH_HOOK_TIMEOUT_MS=${env.CTXGRAPH_HOOK_TIMEOUT_MS || '800 (default)'}`);
+} catch (e) { line('fail', 'settings.json unreadable', e.message); }
+
+// 3. MCP server (gives you ctx_recall / ctx_note on demand)
+try {
+  const d = JSON.parse(readFileSync(join(H, '.claude.json'), 'utf8'));
+  const m = (d.mcpServers || {}).ctxgraph;
+  if (!m) line('fail', 'MCP server', 'ctxgraph not in ~/.claude.json mcpServers');
+  else if (!JSON.stringify(m).includes(APP)) line('warn', 'MCP server', 'registered but not from the stable app path');
+  else line('ok', 'MCP server', 'ctxgraph (ctx_recall, ctx_note, ctx_stats)');
+} catch (e) { line('unknown', 'MCP server', `could not read ~/.claude.json: ${e.message}`); }
+
+// 4. the graph itself
+try {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(DB, { readOnly: true });
+  const n = db.prepare('select count(*) c from node').get().c;
+  const p = db.prepare('select count(distinct project) c from node').get().c;
+  const e = db.prepare('select count(*) c from embedding').get().c;
+  line(n > 0 ? 'ok' : 'warn', 'graph', `${n} nodes, ${p} projects, ${e} embedded (${(statSync(DB).size / 1e6).toFixed(1)} MB)`);
+  if (p > 50) line('warn', 'project sprawl', `${p} distinct project keys — worktrees fragment recall; see scripts/normalize-projects.mjs`);
+} catch (e) { line('fail', 'graph unreachable', `${DB}: ${e.message}`); }
+
+// 5. is recall actually landing? (the question the log answers and nothing else does)
+try {
+  const rows = readFileSync(LOG, 'utf8').trim().split('\n').filter(Boolean);
+  const recent = rows.slice(-200);
+  const hit = recent.filter((r) => r.includes('injected items=')).length;
+  const unk = recent.filter((r) => r.includes('unknown project')).length;
+  const to = recent.filter((r) => r.includes('timeout>')).length;
+  const err = recent.filter((r) => r.includes('hook error') || r.includes('load failed')).length;
+  line(hit > 0 ? 'ok' : 'warn', 'recall landing', `${hit} injected / ${unk} unknown-project / ${to} timeout / ${err} error (last ${recent.length} logged)`);
+  if (rows.length) line('ok', 'last hook activity', rows[rows.length - 1].slice(0, 110));
+} catch { line('unknown', 'recall landing', `no ${LOG} yet — hook has not logged a notable outcome`); }
+
+// 6. local embedding model (recall degrades to keyword-only without it)
+try {
+  execFileSync('curl', ['-sf', '-m', '2', 'http://127.0.0.1:11434/api/tags'], { stdio: 'pipe' });
+  line('ok', 'ollama :11434', 'reachable (semantic recall available)');
+} catch { line('warn', 'ollama :11434', 'unreachable — recall falls back to keyword-only, which still works'); }
+
+console.log(bad ? `\n${bad} check(s) FAILED — memory is not fully wired.` : '\nAll required checks passed.');
+process.exit(bad ? 1 : 0);
