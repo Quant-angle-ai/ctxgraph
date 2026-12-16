@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Quantangle. Licensed under the Apache License, Version 2.0.
+  TEMPLATE. ops/install-launchd.sh substitutes the placeholders with real paths:
+    __NODE__  absolute path of the node binary (Node >= 24)
+    __APP__   install root of ctxgraph (default ~/.claude/ctxgraph/app)
+    __HOME__  your home directory
+  Runs every 15 minutes. No `timeout` binary needed: the hydrator enforces its own --max-seconds budget.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.ctxgraph.hydrate</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>--disable-warning=ExperimentalWarning</string>
+    <string>__APP__/bin/ctxgraph-hydrate</string>
+    <string>--quiet</string>
+  </array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>WorkingDirectory</key><string>__HOME__</string>
+  <key>StandardOutPath</key><string>__HOME__/.claude/ctxgraph/hydrate.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.claude/ctxgraph/hydrate.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+</dict>
+</plist>

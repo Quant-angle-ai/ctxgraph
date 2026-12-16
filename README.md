@@ -20,7 +20,17 @@ If neither of those is a problem for you, you do not need this.
 
 Node.js with `node:sqlite`. **Tested on Node v24.14.1 (macOS)**, where `node:sqlite` loads without a flag, FTS5 works and the test suite passes. No other version has been tested. `package.json` declares `>=24.0.0`; `node:sqlite` was introduced in Node 22.5 behind `--experimental-sqlite`, so on anything older than 24 you may need that flag — run `npm test` first to find out. `node:sqlite` is still marked experimental and prints a warning; the bin scripts suppress it with `--disable-warning=ExperimentalWarning`.
 
-## Install
+## Quick install
+
+    git clone https://github.com/Quant-angle-ai/ctxgraph && cd ctxgraph
+    bin/ctxgraph-install --dry-run   # show exactly what would change
+    bin/ctxgraph-install             # idempotent; backs up settings.json and ~/.claude.json first
+
+It syncs the app, registers the hooks and the MCP server, installs the `/ctx-recall`, `/ctx-why`, `/ctx-error`, `/ctx-note`, `/ctx-doctor`, `/ctx-hydrate` commands, and schedules the hydrator (macOS). `bin/ctxgraph-install --uninstall` removes only what it added and never deletes `graph.db`.
+
+As a Claude Code plugin (hooks + MCP server + commands, loaded from the plugin root): the manifest is in `.claude-plugin/`. The plugin does not install the SessionStart health check or the launchd hydrator; use `ctxgraph-install` for the full setup. Do not enable both, or the hooks run twice.
+
+## Install (manual)
 
 ```sh
 git clone https://github.com/Quant-angle-ai/ctxgraph.git
@@ -93,7 +103,7 @@ or in `~/.claude.json`:
 }
 ```
 
-Tools: `ctx_recall` (search within a token budget), `ctx_note` (write a decision/finding/fix/learning back; deduplicated by kind+title), `ctx_stats` (counts, embedding coverage, Ollama state).
+Tools: `ctx_recall` (search within a token budget), `ctx_note` (write a decision/finding/fix/learning back; deduplicated by kind+title), `ctx_stats` (counts, embedding coverage, Ollama state). Read-only query tools, each capped by `budget_tokens` and returning terse lines with a named `state=`: `ctx_error` (seen this error before? linked fix), `ctx_file` (history of a path), `ctx_why` (decision trail, superseded ones marked), `ctx_timeline`, `ctx_project`, `ctx_related`.
 
 ## CLI
 

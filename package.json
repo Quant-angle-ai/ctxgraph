@@ -18,6 +18,7 @@
     "ctxgraph-waste": "bin/ctxgraph-waste",
     "ctxgraph-doctor": "bin/ctxgraph-doctor",
     "ctxgraph-sync": "bin/ctxgraph-sync",
+    "ctxgraph-install": "bin/ctxgraph-install",
     "ctxgraph-backfill": "bin/ctxgraph-backfill"
   },
   "scripts": {

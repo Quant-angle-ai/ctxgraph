@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "ctxgraph": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/ctxgraph_mcp.mjs"] }
+  }
+}

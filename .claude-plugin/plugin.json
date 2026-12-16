@@ -1,0 +1,8 @@
+{
+  "name": "ctxgraph",
+  "version": "0.1.0",
+  "description": "Local-first context-memory graph: per-prompt recall injection, oversize tool-result trimming, MCP recall/note tools and /ctx-* commands.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Quant-angle-ai/ctxgraph",
+  "repository": "https://github.com/Quant-angle-ai/ctxgraph"
+}

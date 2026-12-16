@@ -21,7 +21,7 @@ import { copyFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, basename } from 'node:path';
 import { canonicalRepoDir, norm } from '../lib/project.mjs';
-import { loadPortConfig, re as mkRe } from '../lib/portconfig.mjs';
+import { loadPortConfig, re as mkRe, expand } from '../lib/portconfig.mjs';
 
 const APPLY = process.argv.includes('--apply'); // default (and --dry-run) = read-only report
 const CONF = loadPortConfig();
@@ -74,6 +74,16 @@ function resolve(p) {
       const m = c.toLowerCase().match(w.re); const t = m && m[w.group] && norm(m[w.group]);
       if (t && known.has(t)) return { to: t, why: `session dir ${c} matches worktree pattern -> ${t}` };
     }
+  }
+  // the key may be a repo/worktree directory name under a configured scan root (e.g. a worktree checked out beside the main repo)
+  for (const root of (CONF.cfg.scanRoots || []).map(expand)) {
+    const d = join(root, p);
+    if (existsSync(join(d, '.git'))) { const main = canonicalRepoDir(d, 2000); const t = main && norm(basename(main)); if (t && t !== p) return { to: t, why: `scan-root dir ${d} is a worktree of ${main}` }; }
+  }
+  // the key itself is a slug of the encoded session dir: owner-config worktree patterns may name the repo directly
+  for (const w of WT_PATTERNS) {
+    const m = `-${p}`.match(w.re); const t = m && m[w.group] && norm(m[w.group]);
+    if (t && known.has(t) && t !== p) return { to: t, why: `key matches worktree pattern -> ${t}` };
   }
   return null;
 }

@@ -14,21 +14,86 @@
 // limitations under the License.
 // ctxgraph-doctor — is the memory layer actually wired into every Claude session?
 // Every check reports a NAMED state. "unknown" is never printed as "ok".
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+
+const ARGV = process.argv.slice(2);
+const QUIET = ARGV.includes('--quiet') || ARGV.includes('--hook');
+const HEAL = ARGV.includes('--heal');
+if (ARGV.includes('--help') || ARGV.includes('-h')) {
+  console.log('ctxgraph-doctor [--quiet|--hook] [--heal]\n  --quiet  print nothing when healthy; print only failures (for a SessionStart hook)\n  --heal   repair what is repairable (reinstall the app, re-register the hooks) before checking');
+  process.exit(0);
+}
 
 const H = homedir();
 const APP = join(H, '.claude', 'ctxgraph', 'app');
 const DB = process.env.CTXGRAPH_DB || join(H, '.claude', 'ctxgraph', 'graph.db');
 const LOG = join(H, '.claude', 'ctxgraph', 'hook.log');
 let bad = 0;
+const found = [];
+const healed = [];
 const line = (state, name, detail) => {
-  const tag = { ok: '  ok  ', warn: ' warn ', fail: ' FAIL ', unknown: 'unknwn' }[state] || state;
   if (state === 'fail') bad++;
-  console.log(`[${tag}] ${name}${detail ? ' — ' + detail : ''}`);
+  found.push({ state, name, detail });
 };
+const render = (f) => {
+  const tag = { ok: '  ok  ', warn: ' warn ', fail: ' FAIL ', unknown: 'unknwn' }[f.state] || f.state;
+  return `[${tag}] ${f.name}${f.detail ? ' — ' + f.detail : ''}`;
+};
+
+function hydrateAgentLoaded() {
+  try { execFileSync('launchctl', ['list', 'com.ctxgraph.hydrate'], { stdio: 'pipe', timeout: 5000 }); return true; } catch { return false; }
+}
+
+// --heal: repair the two failures that are repairable without a human.
+// Anything else is reported, never silently papered over.
+function heal() {
+  // (a) the app the hooks point at is missing -> reinstall it from a checkout
+  if (!existsSync(join(APP, 'hooks', 'inject.mjs'))) {
+    try {
+      const sync = join(H, '.local', 'bin', 'ctxgraph-sync');
+      if (existsSync(sync)) { execFileSync(sync, { stdio: 'pipe', timeout: 30000 }); healed.push('reinstalled app via ctxgraph-sync'); }
+      else healed.push('app missing and no ctxgraph-sync found — NOT repaired');
+    } catch (e) { healed.push(`app reinstall failed: ${e.message} — NOT repaired`); }
+  }
+  // (b) hooks missing from user settings -> re-register them
+  try {
+    const sp = join(H, '.claude', 'settings.json');
+    const s = JSON.parse(readFileSync(sp, 'utf8'));
+    const cmds = JSON.stringify(s.hooks || {});
+    let changed = false;
+    if (!cmds.includes('inject.mjs')) {
+      (s.hooks ||= {}).UserPromptSubmit ||= [];
+      s.hooks.UserPromptSubmit.push({ hooks: [{ type: 'command', command: `node ${join(APP, 'hooks', 'inject.mjs')}`, timeout: 3 }] });
+      changed = true;
+    }
+    if (!cmds.includes('trim.mjs')) {
+      (s.hooks ||= {}).PostToolUse ||= [];
+      s.hooks.PostToolUse.push({ matcher: 'Bash|Read|Grep|Glob|WebFetch|mcp__.*', hooks: [{ type: 'command', command: `node --disable-warning=ExperimentalWarning ${join(APP, 'hooks', 'trim.mjs')}`, timeout: 2 }] });
+      changed = true;
+    }
+    if (changed) {
+      writeFileSync(sp + '.bak-doctor-heal', readFileSync(sp));
+      writeFileSync(sp, JSON.stringify(s, null, 2));
+      healed.push('re-registered hooks in ~/.claude/settings.json (backup written)');
+    }
+  } catch (e) { healed.push(`hook re-registration failed: ${e.message} — NOT repaired`); }
+  // (c) hydrate launchd agent not loaded -> (re)load it (plist if present, else the installer shipped in the app)
+  if (process.platform === 'darwin' && !hydrateAgentLoaded()) {
+    try {
+      const plist = join(H, 'Library', 'LaunchAgents', 'com.ctxgraph.hydrate.plist');
+      const inst = join(APP, 'ops', 'install-launchd.sh');
+      if (existsSync(plist)) execFileSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, plist], { stdio: 'pipe', timeout: 10000 });
+      else if (existsSync(inst)) execFileSync('sh', [inst], { stdio: 'pipe', timeout: 20000 });
+      else throw new Error('no plist and no installer');
+      healed.push(hydrateAgentLoaded() ? 'loaded com.ctxgraph.hydrate launchd agent' : 'launchctl ran but agent still not loaded — NOT repaired');
+    } catch (e) { healed.push(`hydrate agent load failed: ${String(e.message).split('\n')[0]} — NOT repaired`); }
+  }
+}
+
+if (HEAL) heal();
 
 // 1. the stable app the hooks point at
 if (existsSync(join(APP, 'hooks', 'inject.mjs')) && existsSync(join(APP, 'lib', 'graph.mjs')))
@@ -66,11 +131,41 @@ try {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(DB, { readOnly: true });
   const n = db.prepare('select count(*) c from node').get().c;
-  const p = db.prepare('select count(distinct project) c from node').get().c;
+  const p = db.prepare("select count(distinct project) c from node where kind != 'project'").get().c; // content-bearing keys: a project-only stub fragments nothing
+  const stubs = db.prepare('select count(distinct project) c from node').get().c - p;
   const e = db.prepare('select count(*) c from embedding').get().c;
-  line(n > 0 ? 'ok' : 'warn', 'graph', `${n} nodes, ${p} projects, ${e} embedded (${(statSync(DB).size / 1e6).toFixed(1)} MB)`);
+  line(n > 0 ? 'ok' : 'warn', 'graph', `${n} nodes, ${p} projects${stubs > 0 ? ` (+${stubs} empty project stubs)` : ''}, ${e} embedded (${(statSync(DB).size / 1e6).toFixed(1)} MB)`);
   if (p > 50) line('warn', 'project sprawl', `${p} distinct project keys — worktrees fragment recall; see scripts/normalize-projects.mjs`);
 } catch (e) { line('fail', 'graph unreachable', `${DB}: ${e.message}`); }
+
+// 4b. is the graph still being hydrated? (a graph nobody refreshes goes stale silently)
+{
+  const HSTATUS = join(H, '.claude', 'ctxgraph', 'hydrate-status.json');
+  const ago = (ms) => (ms < 3600e3 ? `${Math.round(ms / 60e3)}m` : `${(ms / 3600e3).toFixed(1)}h`);
+  let raw = null;
+  try { raw = readFileSync(HSTATUS, 'utf8'); } catch { /* missing */ }
+  if (raw === null) line('fail', 'graph hydration', `no ${HSTATUS} — hydrator has never run; run \`ctxgraph-hydrate\` or ops/install-launchd.sh`);
+  else {
+    let st = null;
+    try { st = JSON.parse(raw); } catch { /* unparseable */ }
+    const okState = st && ['ok', 'partial', 'deferred_load', 'failed'].includes(st.state);
+    const okAt = st && Date.parse(st.last_success_at);
+    if (!okState) line('unknown', 'graph hydration', `${HSTATUS} unparseable or has no valid state`);
+    else if (st.state === 'failed') line('fail', 'graph hydration', `last run FAILED at ${st.last_run_at}: ${(st.errors || []).slice(0, 2).join(' | ') || 'no error recorded'}`);
+    else if (!okAt) line('warn', 'graph hydration', `state=${st.state} but no last_success_at recorded`);
+    else {
+      const age = Date.now() - okAt;
+      const runAge = Date.now() - Date.parse(st.last_run_at);
+      if (age > 2 * 3600e3) line('warn', 'graph hydration', `STALE: last success ${ago(age)} ago (state=${st.state}, last run ${Number.isFinite(runAge) ? ago(runAge) + ' ago' : 'unknown'})`);
+      else if (st.state === 'ok') line('ok', 'graph hydration', `last success ${ago(age)} ago, ${st.watermark_count} sources watermarked`);
+      else line('warn', 'graph hydration', `state=${st.state}, last success ${ago(age)} ago${(st.errors || [])[0] ? ' — ' + st.errors[0] : ''}${st.detail && st.detail.embedding ? ` (embedding: ${st.detail.embedding})` : ''}`);
+    }
+  }
+  if (process.platform === 'darwin') {
+    if (hydrateAgentLoaded()) line('ok', 'hydrate agent', 'com.ctxgraph.hydrate loaded (launchd, every 15 min)');
+    else line('warn', 'hydrate agent', 'com.ctxgraph.hydrate not loaded — run ops/install-launchd.sh or ctxgraph-doctor --heal');
+  }
+}
 
 // 5. is recall actually landing? (the question the log answers and nothing else does)
 try {
@@ -90,5 +185,19 @@ try {
   line('ok', 'ollama :11434', 'reachable (semantic recall available)');
 } catch { line('warn', 'ollama :11434', 'unreachable — recall falls back to keyword-only, which still works'); }
 
-console.log(bad ? `\n${bad} check(s) FAILED — memory is not fully wired.` : '\nAll required checks passed.');
-process.exit(bad ? 1 : 0);
+if (QUIET) {
+  // Silence is the healthy case: a SessionStart hook must cost nothing when all is well.
+  const loud = found.filter((f) => f.state === 'fail' || f.state === 'unknown');
+  if (loud.length || healed.length) {
+    console.log('[ctxgraph-doctor] memory layer is NOT fully wired — recall and result-trimming may be off:');
+    for (const f of loud) console.log(render(f));
+    for (const h of healed) console.log(`[ heal ] ${h}`);
+    console.log('Run `ctxgraph-doctor` for the full report, or `ctxgraph-doctor --heal` to repair.');
+  }
+  process.exit(0); // never fail a session start
+} else {
+  for (const f of found) console.log(render(f));
+  for (const h of healed) console.log(`[ heal ] ${h}`);
+  console.log(bad ? `\n${bad} check(s) FAILED — memory is not fully wired.` : '\nAll required checks passed.');
+  process.exit(bad ? 1 : 0);
+}

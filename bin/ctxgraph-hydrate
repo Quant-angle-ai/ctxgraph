@@ -1,0 +1,143 @@
+#!/usr/bin/env node
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-hydrate — incremental, idempotent, bounded, load-aware hydration of the graph. Safe on a timer.
+//   ctxgraph-hydrate [--max-seconds 120] [--max-nodes 5000] [--max-load 30] [--min-free-mb 512]
+//                    [--embed-limit 200] [--no-embed] [--db PATH] [--quiet]
+// Watermark = per source file: absolute path -> "<bytes>:<mtime-ms>" (bin/port.mjs state, stored beside the DB as
+//   <db>.port-state.json), plus the last git-scan time in hydrate-state.json. Unchanged files cost one stat().
+// Idempotence: node id is stable and node.hash = sha256(title+body); addNode() returns 'unchanged' for a re-seen node.
+// Status: ~/.claude/ctxgraph/hydrate-status.json  (state: ok | partial | deferred_load | failed)
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dataDir, statusPath, writeJsonAtomic, readJson, nextStatus, load5, availableMemMB, acquireLock, releaseLock } from '../lib/hydrate.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+const flag = (n) => argv.includes('--' + n);
+const opt = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
+if (flag('help') || flag('h')) { console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').filter((l) => l.startsWith('//   ') || l.startsWith('// ctxgraph-hydrate')).map((l) => l.slice(3)).join('\n')); process.exit(0); }
+
+const MAX_S = +opt('max-seconds', 120), MAX_NODES = +opt('max-nodes', 5000), MAX_LOAD = +opt('max-load', 30), MIN_FREE = +opt('min-free-mb', 512), EMBED_LIMIT = +opt('embed-limit', 200);
+const DIR = dataDir();
+const DB = opt('db', process.env.CTXGRAPH_DB || path.join(DIR, 'graph.db'));
+const QUIET = flag('quiet');
+const T0 = Date.now();
+fs.mkdirSync(DIR, { recursive: true });
+const log = (m) => { if (!QUIET) console.error(`[hydrate] ${m}`); };
+
+const prev = readJson(statusPath());
+const errors = [];
+const run = { state: 'failed', processed: 0, skipped: 0, errors, duration_ms: 0, watermark_count: 0, ingest_verified: false, detail: {} };
+const finish = (code = 0) => {
+  run.duration_ms = Date.now() - T0;
+  const st = nextStatus(prev, run);
+  try { writeJsonAtomic(statusPath(), st); } catch (e) { console.error(`[hydrate] cannot write status: ${e.message}`); code = 2; }
+  releaseLock(path.join(DIR, 'hydrate.lock'));
+  console.log(JSON.stringify(st));
+  process.exit(code);
+};
+
+if (!acquireLock(path.join(DIR, 'hydrate.lock'))) { console.log(JSON.stringify({ state: 'skipped_locked', note: 'another hydrate run is active; status file left untouched' })); process.exit(0); }
+process.on('uncaughtException', (e) => { errors.push(`uncaught: ${e.message}`); run.state = 'failed'; finish(1); });
+
+const nodeCount = async () => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(DB, { readOnly: true }); try { return d.prepare('select count(*) c from node').get().c; } finally { d.close(); } };
+const projectKeys = async () => { const { DatabaseSync } = await import('node:sqlite'); const d = new DatabaseSync(DB, { readOnly: true }); try { return d.prepare('select count(distinct project) c from node').get().c; } finally { d.close(); } };
+const MAX_NEW_KEYS = +opt('max-new-projects', 5); // sprawl guard: one run minting more distinct project keys than this is a regression, not growth
+
+// 0. one-time safety copy before this code path first writes (consistent snapshot, WAL-safe)
+const hstatePath = path.join(DIR, 'hydrate-state.json');
+const hstate = readJson(hstatePath, {});
+try {
+  if (!fs.existsSync(DB)) throw new Error(`graph db missing: ${DB}`);
+  if (!hstate.backup_done) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const bak = `${DB}.bak-hydrate-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    const d = new DatabaseSync(DB); d.exec(`VACUUM INTO '${bak.replace(/'/g, "''")}'`); d.close();
+    hstate.backup_done = bak; writeJsonAtomic(hstatePath, hstate); log(`backup -> ${bak}`);
+  }
+} catch (e) { errors.push(`backup/precheck failed: ${e.message}`); run.state = 'failed'; finish(1); }
+
+let before, keysBefore;
+try { before = await nodeCount(); keysBefore = await projectKeys(); } catch (e) { errors.push(`cannot read graph: ${e.message}`); finish(1); }
+
+// 1. ingest via bin/port.mjs (cwd-independent sources: memory dirs, standing orders, graphify, git, transcripts)
+const gitSince = hstate.git_scanned_at ? new Date(Date.parse(hstate.git_scanned_at) - 86400000).toISOString() : null; // 1-day overlap; ids make it idempotent
+const scanStart = new Date().toISOString();
+const args = [path.join(HERE, 'port.mjs'), '--db', DB, '--all', '--mem-all', '--only', 'memory,standing,graphify,git,transcripts,causal',
+  '--max-nodes', String(MAX_NODES), '--deadline', String(T0 + MAX_S * 1000), ...(gitSince ? ['--git-since', gitSince] : [])];
+const ingest = await new Promise((resolve) => {
+  const c = spawn(process.execPath, args, { cwd: os.homedir(), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CTXGRAPH_DB: DB } });
+  let out = '', err = ''; c.stdout.on('data', (b) => { out += b; }); c.stderr.on('data', (b) => { err = (err + b).slice(-4000); });
+  const kill = setTimeout(() => { errors.push(`ingest exceeded hard limit ${MAX_S + 30}s; killed`); c.kill('SIGTERM'); }, (MAX_S + 30) * 1000);
+  c.on('close', (code) => { clearTimeout(kill); resolve({ code, out, err }); });
+});
+let rep = null; try { rep = JSON.parse(ingest.out); } catch { /* reported below */ }
+if (ingest.code !== 0 || !rep) { errors.push(`ingest exit ${ingest.code}: ${ingest.err.trim().split('\n').slice(-3).join(' | ')}`); }
+else {
+  run.ingest_verified = true;
+  run.processed = rep.new_or_updated_nodes;
+  const tr = rep.transcripts || {};
+  run.skipped = (tr.skipped_unchanged || 0) + (rep.memory_unchanged_skipped || 0);
+  run.watermark_count = rep.watermarks;
+  if (rep.git_failed) errors.push(`git scan failed/timed out for ${rep.git_failed} repo(s); will retry next run`);
+  if (!rep.stopped && !rep.git_failed) { hstate.git_scanned_at = scanStart; writeJsonAtomic(hstatePath, hstate); }
+  run.detail.causal = rep.causal;
+  run.detail.ingest = { stopped: rep.stopped, transcripts: tr, by_source: rep.by_source, seconds: rep.seconds };
+  if (rep.stopped) errors.push(`ingest stopped by budget (${rep.stopped}); remaining work resumes next run`);
+}
+
+// 2. embedding — load/memory aware. Deferral is a NAMED state, never silent success.
+let embedState = 'skipped_no_embed';
+if (!flag('no-embed') && run.ingest_verified) {
+  const l5 = load5(), mem = availableMemMB();
+  run.detail.load5 = +l5.toFixed(1); run.detail.free_mb = mem;
+  if (l5 > MAX_LOAD) embedState = `deferred_load (load5 ${l5.toFixed(1)} > ${MAX_LOAD})`;
+  else if (mem < MIN_FREE) embedState = `deferred_load (free ${mem}MB < ${MIN_FREE}MB)`;
+  else {
+    try {
+      const g = await import(pathToFileURL(path.join(HERE, '..', 'lib', 'graph.mjs')).href);
+      process.env.CTXGRAPH_DB = DB; g.open(DB);
+      let r = { embedded: 0, pending_after: null, state: 'available' };
+      while (r.embedded < EMBED_LIMIT && Date.now() - T0 < MAX_S * 1000) { // small chunks so the --max-seconds budget holds
+        const c = await g.embedPending({ limit: Math.min(20, EMBED_LIMIT - r.embedded) });
+        r = { ...c, embedded: r.embedded + c.embedded };
+        if (c.state !== 'available' || c.pending_after === 0 || c.embedded === 0) break;
+      }
+      g.close();
+      run.processed += r.embedded; run.detail.embed = r;
+      embedState = r.state === 'available' ? (r.pending_after > 0 ? `backlog ${r.pending_after}` : 'complete') : `unavailable (${r.reason || 'unknown'})`;
+      if (r.state !== 'available') errors.push(`embedding ${embedState}`);
+    } catch (e) { embedState = 'error'; errors.push(`embedding error: ${e.message}`); }
+  }
+}
+run.detail.embedding = embedState;
+
+// 3. verify against the DB itself, then name the state
+let after = before;
+try { after = await nodeCount(); } catch (e) { errors.push(`post-run read failed: ${e.message}`); run.ingest_verified = false; }
+run.detail.nodes_before = before; run.detail.nodes_after = after;
+try {
+  const keysAfter = await projectKeys(); run.detail.project_keys_before = keysBefore; run.detail.project_keys_after = keysAfter;
+  if (rep && rep.project_keys_unresolved) run.detail.project_keys_unresolved = rep.project_keys_unresolved;
+  if (keysAfter - keysBefore > MAX_NEW_KEYS) errors.push(`PROJECT-KEY SPRAWL: this run added ${keysAfter - keysBefore} distinct project keys (limit ${MAX_NEW_KEYS}); run scripts/normalize-projects.mjs and check worktreePatterns`);
+} catch (e) { errors.push(`project-key count failed: ${e.message}`); }
+if (!run.ingest_verified || errors.some((e) => e.startsWith('PROJECT-KEY SPRAWL'))) run.state = 'failed';
+else if (embedState.startsWith('deferred_load') && !errors.length) run.state = 'deferred_load';
+else if (errors.length || embedState.startsWith('backlog')) run.state = 'partial';
+else run.state = 'ok';
+finish(run.state === 'failed' ? 1 : 0);

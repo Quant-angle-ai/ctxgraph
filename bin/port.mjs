@@ -39,7 +39,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { loadPortConfig, expand, anyOf, re as mkRe, encodeCwd } from '../lib/portconfig.mjs';
-import { detectProject } from '../lib/project.mjs';
+import { detectProject, canonicalProjectForDir } from '../lib/project.mjs';
 
 const HOME = os.homedir();
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,9 +47,13 @@ const argv = process.argv.slice(2);
 const flag = (n) => argv.includes('--' + n);
 const opt = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
 const DB = opt('db', process.env.CTXGRAPH_DB || path.join(HOME, '.ctxgraph', 'ctxgraph.db'));
-const ONLY = new Set(opt('only', 'memory,remember,standing,docs,graphify,git,transcripts').split(','));
+const ONLY = new Set(opt('only', 'memory,remember,standing,docs,graphify,git,transcripts,causal').split(','));
 const FORCE = flag('force'), DRY = flag('dry') || flag('dry-run'), USE_LLM = flag('llm');
 const LLM_LIMIT = +opt('llm-limit', 50), GIT_DAYS = +opt('git-days', 365), MAX_FILES = +opt('max-files', 1e9);
+// Budgets for unattended runs (bin/ctxgraph-hydrate): stop cleanly, report why, resume next run from the watermark.
+const MAX_NODES = +opt('max-nodes', 1e12), DEADLINE = +opt('deadline', 0) || Infinity, GIT_SINCE = opt('git-since', null), MEM_ALL = flag('mem-all');
+let newNodes = 0, stopped = null;
+const overBudget = () => { if (stopped) return true; if (Date.now() > DEADLINE) stopped = 'max-seconds'; else if (newNodes >= MAX_NODES) stopped = 'max-nodes'; return !!stopped; };
 const CONF = loadPortConfig(); const CFG = CONF.cfg;
 const PROJ_DIR = path.join(HOME, '.claude', 'projects');
 const CWD = process.cwd();
@@ -110,7 +114,7 @@ async function loadGraph() {
   let inTx = false;
   const begin = () => { if (!inTx && db?.exec) { db.exec('BEGIN'); inTx = true; } };
   const commit = () => { if (inTx) { db.exec('COMMIT'); inTx = false; } };
-  return { up, ed, begin, commit, close: () => { commit(); closeFn(); } };
+  return { db, up, ed, begin, commit, close: () => { commit(); closeFn(); } };
 }
 
 const stats = { src: {}, kind: {}, edges: 0, skippedPersonal: 0 };
@@ -121,6 +125,7 @@ function node(n) {
   const row = { project: null, meta: {}, ...n, body: n.body ?? '' };
   const act = DRY ? 'inserted' : G.up(row);
   bump(cur, act === 'unchanged' ? 'same' : act === 'updated' ? 'updated' : 'new', n.kind);
+  if (act !== 'unchanged') newNodes++;
   return n.id;
 }
 const edgeSeen = new Set();
@@ -154,15 +159,23 @@ function sections(t, maxSecs = 60) {
 }
 
 // ---------- sources ----------
+let memSkipped = 0; const memSigs = new Map();
 function portMemory() {
   cur = 'memory';
-  if (!fs.existsSync(MEM_DIR)) return;
+  // --mem-all: every Claude project dir's memory/ (project derived from the dir name), per-file watermark so unchanged notes cost one stat.
+  const targets = MEM_ALL
+    ? (fs.existsSync(PROJ_DIR) ? fs.readdirSync(PROJ_DIR).map((d) => ({ dir: path.join(PROJ_DIR, d, 'memory'), proj: slug(projectOfDir(d)) })) : [])
+    : [{ dir: MEM_DIR, proj: CUR_PROJECT }];
+  for (const t of targets) { if (overBudget()) break; if (fs.existsSync(t.dir)) portMemoryDir(t.dir, t.proj, MEM_ALL); }
+}
+function portMemoryDir(MEM_DIR, CUR_PROJECT, incremental) {
   const pid = project(CUR_PROJECT);
   const idBy = new Map(); const pend = [];
   const TYPEKIND = { feedback: 'owner_rule', user: 'learning', project: 'learning', reference: 'artifact' };
   for (const f of fs.readdirSync(MEM_DIR).filter((x) => x.endsWith('.md'))) {
     const fp = path.join(MEM_DIR, f); const base = f.replace(/\.md$/, '');
     if (SKIP_PERSONAL.test(base)) { stats.skippedPersonal++; continue; }
+    if (incremental && !FORCE) { const s = fs.statSync(fp); const sig = `${s.size}:${Math.floor(s.mtimeMs)}`; if (state.files[fp] === sig) { memSkipped++; continue; } memSigs.set(fp, sig); }
     const raw = fs.readFileSync(fp, 'utf8');
     if (f === 'MEMORY.md') { node({ id: 'artifact:memory-index', kind: 'artifact', project: CUR_PROJECT, title: 'MEMORY.md index', body: redact(cap(raw, 12000)), source: `${fp}:1` }); continue; }
     const [fm, body] = frontmatter(raw);
@@ -174,6 +187,7 @@ function portMemory() {
     edge(id, pid, 'in_project');
     for (const m of body.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)) pend.push([id, m[1].trim()]);
   }
+  for (const [fp, sig] of memSigs) state.files[fp] = sig; memSigs.clear();
   for (const [id, t] of pend) { const d = idBy.get(t) || idBy.get(t.replace(/\.md$/, '')) || idBy.get(slug(t)); if (d && d !== id) edge(id, d, 'relates_to'); }
 }
 
@@ -225,7 +239,8 @@ function portGraphify() {
   const cands = [FS3, ...(CFG.extraDirs || []).map(expand), ...kids()];
   for (const r of cands) {
     const fp = path.join(r, 'graphify-out', 'GRAPH_REPORT.md'); if (!fs.existsSync(fp)) continue;
-    const name = path.basename(r); const pid = project(name);
+    const name = (() => { try { if (fs.statSync(path.join(r, '.git')).isFile()) return detectProject(r); } catch {} return path.basename(r); })(); // linked worktree -> its main repo's key
+    const pid = project(name);
     const t = fs.readFileSync(fp, 'utf8'); const aid = `artifact:graphify-${slug(name)}`;
     node({ id: aid, kind: 'artifact', project: slug(name), title: `graphify report: ${name}`, body: redact(cap(t, 10000)), source: `${fp}:1`, meta: { reuse: 'graphify-out' } });
     edge(aid, pid, 'in_project');
@@ -234,16 +249,17 @@ function portGraphify() {
   }
 }
 
-function git(repo, args, timeout = 60000) { return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout, maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] }); }
+function git(repo, args, timeout = 60000) { timeout = Math.max(5000, Math.min(timeout, DEADLINE - Date.now())); return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout, maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] }); }
 function portGit() {
   cur = 'git';
   const dirs = [FS3, ...kids()].filter((d) => fs.existsSync(path.join(d, '.git')));
   const seenCommon = new Set(), seenSha = new Set();
   for (const repo of dirs) {
+    if (overBudget()) break;
     let common; try { common = path.resolve(repo, git(repo, ['rev-parse', '--git-common-dir']).trim()); } catch { continue; }
     if (seenCommon.has(common)) continue; seenCommon.add(common);
     const name = path.basename(path.basename(common) === '.git' ? path.dirname(common) : repo); const pid = project(name);
-    let out; try { out = git(repo, ['log', '--all', `--since=${GIT_DAYS}.days`, '--max-count=4000', '-i', '-E', '--grep=fix|bug|repair|regress|root cause|resolve|hotfix', '--name-only', '--format=%x1e%H%x1f%aI%x1f%s%x1f%b%x1f'], 120000); } catch { continue; }
+    let out; try { out = git(repo, ['log', '--all', GIT_SINCE ? `--since=${GIT_SINCE}` : `--since=${GIT_DAYS}.days`, '--max-count=4000', '-i', '-E', '--grep=fix|bug|repair|regress|root cause|resolve|hotfix', '--name-only', '--format=%x1e%H%x1f%aI%x1f%s%x1f%b%x1f'], 120000); } catch { stats.gitFailed = (stats.gitFailed || 0) + 1; if (Date.now() >= DEADLINE - 100) stopped ||= 'max-seconds'; continue; }
     for (const rec of out.split('\x1e').slice(1)) {
       const [sha1, date, subj, bodyRaw, files] = rec.split('\x1f'); if (!sha1 || seenSha.has(sha1)) continue; seenSha.add(sha1);
       if (/^auto:/i.test(subj) || !/\b(fix|bug|repair|regress|root cause|resolve|hotfix)/i.test(subj)) continue;
@@ -255,6 +271,68 @@ function portGit() {
     }
     flushEdges(); G.commit(); G.begin();
   }
+}
+
+// ---------- causal edges (error --fixed_by--> fix) ----------
+// Evidence-only. A link is written ONLY when the fix itself carries evidence about the error:
+//   R1 signature-quote : the fix body quotes the error's normalized signature (exception/errno token + >=24 chars of message),
+//                        the signature matches at most 2 fix nodes (else ambiguous -> rejected), same project, and the fix is not
+//                        older than the error's session.        confidence 0.9 (sig >= 60 chars) / 0.75
+//   R2 file+token      : the error text names a file the fix commit touched (path-suffix match, generic names excluded) AND the
+//                        error and the commit text share a rare identifier (>=8 chars), same project, commit dated within
+//                        [error session start, error session end + 14d].   confidence 0.55
+// NEVER used: same-session proximity. Everything else is counted as a rejection by reason, and no edge is written.
+const GENERIC_FILE = /^(index|main|app|utils?|config|settings|package|readme|test|__init__|setup|server|client|types?|models?|route|routes|page|layout)\.[a-z0-9]+$/i;
+const HARNESS_NOISE = /requires? approval|<tool_use_error>|^Blocked:|Commands that change directories|The user doesn't want|was rejected|Path does not exist|Exit code \d+\s*$/i;
+const NOISE_SIG = /requires approval|permission|multiple operations|user doesn't want|tool use was rejected|no such file or directory$/i;
+const normSig = (t) => t.toLowerCase().replace(/\/[^\s'"`:)]+/g, '<p>').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+function errSignature(body) {
+  const m = /\b([A-Z][A-Za-z]{2,}(?:Error|Exception)|E[A-Z]{3,}|ERR_[A-Z_]+|Traceback|fatal)\b[:\s]/.exec(body); if (!m) return null;
+  const sig = normSig(body.slice(m.index, m.index + 160)).split(/\s+(?:at|in|from|on|file)\s+<p>|\s+<p>/)[0].replace(/[\s:,.;]+$/, '').slice(0, 110); // drop the location tail: it is where the error happened, not what it was
+  return sig.length >= 24 + m[1].length && !NOISE_SIG.test(sig) ? sig : null;
+}
+const rareTokens = (t) => new Set((String(t).match(/[A-Za-z_][A-Za-z0-9_]{7,}/g) || []).map((x) => x.toLowerCase()));
+function portCausal() {
+  cur = 'causal'; const db = G.db; const R = { fixed_by: 0, rejected: {}, candidates: 0 };
+  const rej = (why) => { R.rejected[why] = (R.rejected[why] || 0) + 1; };
+  const sessMeta = new Map(); // session uuid -> [startMs, endMs]
+  for (const r of db.prepare("SELECT id, meta FROM node WHERE kind='session'").all()) { try { const m = JSON.parse(r.meta) || {}; if (m.start) sessMeta.set(r.id.slice(8), [Date.parse(m.start), Date.parse(m.end || m.start)]); } catch {} }
+  const fixes = db.prepare("SELECT id, project, title, body, meta FROM node WHERE kind='fix'").all().map((f) => {
+    let m = {}; try { m = JSON.parse(f.meta) || {}; } catch {}
+    const t = Date.parse(m.date || m.ts || ''); const text = normSig(`${f.title}\n${f.body}`);
+    return { ...f, t, text, tokens: rareTokens(`${f.title} ${f.body}`), git: f.id.startsWith('fix:git-') };
+  });
+  const files = new Map(); // fix id -> touched paths (git fixes: fix --about--> file:<proj>/<path>)
+  for (const r of db.prepare("SELECT e.src, n.title FROM edge e JOIN node n ON n.id=e.dst WHERE e.rel='about' AND e.src LIKE 'fix:git-%' AND n.kind='file'").all()) (files.get(r.src) || files.set(r.src, []).get(r.src)).push(r.title);
+  for (const er of db.prepare("SELECT id, project, body, source FROM node WHERE kind='error'").all()) {
+    if (HARNESS_NOISE.test(er.body)) { rej('harness-noise-not-a-real-failure'); continue; }
+    const sig = errSignature(er.body);
+    const sid = (/([0-9a-f-]{36})\.jsonl:/.exec(er.source || '') || [])[1]; const sw = sessMeta.get(sid);
+    const links = new Map();
+    if (sig) {
+      const key = sig.slice(0, 80); const hits = fixes.filter((f) => f.text.includes(key));
+      if (hits.length > 2) rej('ambiguous-signature'); else for (const f of hits) {
+        R.candidates++;
+        if (f.project !== er.project) { rej('different-project'); continue; }
+        if (!Number.isFinite(f.t)) { rej('fix-has-no-timestamp'); continue; }
+        if (sw && f.t < sw[0]) { rej('fix-predates-error-session'); continue; }
+        links.set(f.id, { rule: 'signature-quote', confidence: sig.length >= 60 ? 0.9 : 0.75, evidence: `fix text quotes error signature: ${key}` });
+      }
+    } else rej('error-has-no-distinctive-signature');
+    const paths = [...new Set(er.body.match(/[\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z0-9]{1,6}|\b[\w-]{8,}\.[a-z]{1,4}\b/g) || [])].filter((x) => !GENERIC_FILE.test(path.basename(x)));
+    const et = rareTokens(er.body);
+    if (paths.length && sw) for (const f of fixes) {
+      if (!f.git || links.has(f.id) || f.project !== er.project) continue;
+      const fl = files.get(f.id) || []; const hit = paths.find((p) => fl.some((x) => x === p || x.endsWith('/' + p) || p.endsWith('/' + x)));
+      if (!hit) continue; R.candidates++;
+      if (!(f.t >= sw[0] && f.t <= sw[1] + 14 * 864e5)) { rej('file-match-outside-time-window'); continue; }
+      const shared = [...et].filter((t) => f.tokens.has(t) && !hit.toLowerCase().includes(t));
+      if (!shared.length) { rej('file-match-without-shared-identifier'); continue; }
+      links.set(f.id, { rule: 'file+token', confidence: 0.55, evidence: `commit touched ${hit}; shared identifier(s): ${shared.slice(0, 3).join(', ')}` });
+    }
+    for (const [fid, l] of links) { edge(er.id, fid, 'fixed_by', l.confidence, { rule: l.rule, confidence: l.confidence, evidence: l.evidence, note: 'evidence-linked; session proximity is NOT used' }); R.fixed_by++; }
+  }
+  stats.causal = R;
 }
 
 // ---------- transcripts ----------
@@ -280,10 +358,18 @@ async function llmSummary(sid, first, last) {
   return null;
 }
 
+const WT_PATTERNS = (CFG.worktreePatterns || []).map((w) => ({ re: mkRe(w.match), group: w.group ?? 1 })).filter((w) => w.re);
+let KNOWN_KEYS = null; const projCache = new Map(); const unresolvedProj = new Map();
 function projectOfDir(d) {
+  if (projCache.has(d)) return projCache.get(d);
   let p = d.startsWith(HOME_ENC) ? d.slice(HOME_ENC.length).replace(/^-/, '') : d.replace(/^-/, '');
   for (const r of STRIP) p = p.replace(r, '');
-  return p || 'home';
+  p = p || 'home';
+  // Canonicalise: worktree transcript dirs must not mint a project key each (that fragmented recall: 33 -> 660 keys).
+  KNOWN_KEYS ||= new Set(G?.db ? G.db.prepare('SELECT DISTINCT project p FROM node WHERE project IS NOT NULL').all().map((r) => r.p) : []);
+  const r = canonicalProjectForDir(d, p, { patterns: WT_PATTERNS, known: KNOWN_KEYS });
+  if (r.how === 'unresolved') unresolvedProj.set(r.key, (unresolvedProj.get(r.key) || 0) + 1); // named, reported in the run output
+  KNOWN_KEYS.add(r.key); projCache.set(d, r.key); return r.key;
 }
 const txt = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b.type === 'text').map((b) => b.text).join('\n') : '');
 async function portTranscript(fp, dirName) {
@@ -365,20 +451,21 @@ async function portTranscripts() {
   }
   let done = 0, skipped = 0;
   for (const t of todo) {
-    if (done >= MAX_FILES) break;
+    if (done >= MAX_FILES || overBudget()) break;
     const sid = path.basename(t.fp, '.jsonl');
     const wantLlm = USE_LLM && !state.llm[sid] && llmUsed < LLM_LIMIT;
     if (!FORCE && state.files[t.fp] === t.sig && !wantLlm) { skipped++; continue; }
     try { G.begin(); await portTranscript(t.fp, t.d); flushEdges(); G.commit(); state.files[t.fp] = t.sig; } catch (e) { try { G.commit(); } catch {} console.error('transcript failed', t.fp, e.message); }
     if (++done % 25 === 0) { saveState(); process.stderr.write(`\r transcripts ${done}+${skipped}/${todo.length} ${((Date.now() - T0) / 1000) | 0}s`); }
   }
-  saveState(); process.stderr.write('\n'); stats.transcripts = { total: todo.length, parsed: done, skipped_unchanged: skipped, llm_summaries: llmUsed };
+  saveState(); process.stderr.write('\n'); stats.transcripts = { total: todo.length, parsed: done, skipped_unchanged: skipped, llm_summaries: llmUsed, remaining: todo.length - done - skipped };
 }
 
 // ---------- main ----------
 G = await loadGraph();
 G.begin();
-const steps = [['memory', portMemory], ['remember', portRemember], ['standing', portStanding], ['docs', portDocs], ['graphify', portGraphify], ['git', portGit], ['transcripts', portTranscripts]];
-for (const [n, fn] of steps) if (ONLY.has(n)) { const t = Date.now(); await fn(); flushEdges(); G.commit(); G.begin(); console.error(`[${n}] ${((Date.now() - t) / 1000).toFixed(1)}s`); }
+const steps = [['memory', portMemory], ['remember', portRemember], ['standing', portStanding], ['docs', portDocs], ['graphify', portGraphify], ['git', portGit], ['transcripts', portTranscripts], ['causal', portCausal]];
+for (const [n, fn] of steps) if (ONLY.has(n) && !overBudget()) { const t = Date.now(); await fn(); flushEdges(); G.commit(); saveState(); G.begin(); console.error(`[${n}] ${((Date.now() - t) / 1000).toFixed(1)}s`); }
+saveState();
 G.close();
-console.log(JSON.stringify({ db: DB, dry: DRY, seconds: +((Date.now() - T0) / 1000).toFixed(1), by_source: stats.src, by_kind_new: stats.kind, edges_touched: stats.edges, dangling_edges_skipped: stats.dangling || 0, personal_files_skipped: stats.skippedPersonal, transcripts: stats.transcripts, standing: stats.standing, llm: USE_LLM ? (stats.llm || (process.env.CTXGRAPH_LLM ? 'enabled' : 'unset')) : 'off', scope: ALL ? 'all' : ONLY_PROJECT ? `project:${ONLY_PROJECT}` : `cwd:${CUR_PROJECT}`, config: { state: CONF.state, path: CONF.path } }, null, 1));
+console.log(JSON.stringify({ db: DB, dry: DRY, new_or_updated_nodes: newNodes, stopped: stopped || null, memory_unchanged_skipped: memSkipped, git_failed: stats.gitFailed || 0, watermarks: Object.keys(state.files).length, seconds: +((Date.now() - T0) / 1000).toFixed(1), by_source: stats.src, by_kind_new: stats.kind, edges_touched: stats.edges, dangling_edges_skipped: stats.dangling || 0, personal_files_skipped: stats.skippedPersonal, transcripts: stats.transcripts, standing: stats.standing, causal: stats.causal, project_keys_unresolved: unresolvedProj.size ? { count: unresolvedProj.size, keys: [...unresolvedProj.keys()].slice(0, 20) } : 0, llm: USE_LLM ? (stats.llm || (process.env.CTXGRAPH_LLM ? 'enabled' : 'unset')) : 'off', scope: ALL ? 'all' : ONLY_PROJECT ? `project:${ONLY_PROJECT}` : `cwd:${CUR_PROJECT}`, config: { state: CONF.state, path: CONF.path } }, null, 1));

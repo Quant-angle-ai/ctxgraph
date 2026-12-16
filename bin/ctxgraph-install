@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-install — one-command, idempotent installer (and uninstaller).
+//   ctxgraph-install [--dry-run] [--uninstall] [--no-sync]
+// Every step reports a NAMED state; a re-run on a finished install changes nothing.
+// Existing config is read, merged and written back; a timestamped backup precedes every edit.
+// --uninstall removes only what this script added and NEVER touches graph.db.
+import { readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, unlinkSync, lstatSync,
+  readlinkSync, readdirSync, copyFileSync, renameSync, realpathSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
+
+const ARGV = process.argv.slice(2);
+if (ARGV.includes('--help') || ARGV.includes('-h')) {
+  console.log('ctxgraph-install [--dry-run] [--uninstall] [--no-sync]\n  --dry-run    print exactly what would change, change nothing\n  --uninstall  remove only what the installer added; graph.db is never deleted\n  --no-sync    do not rsync the checkout to the live app dir (use if app/ is already current)');
+  process.exit(0);
+}
+const DRY = ARGV.includes('--dry-run');
+const UNINSTALL = ARGV.includes('--uninstall');
+const NOSYNC = ARGV.includes('--no-sync');
+
+const H = homedir();
+const SRC = resolve(dirname(realpathSync(fileURLToPath(import.meta.url))), '..');
+const BASE = join(H, '.claude', 'ctxgraph');
+const APP = join(BASE, 'app');
+const DB = process.env.CTXGRAPH_DB || join(BASE, 'graph.db');
+const SETTINGS = join(H, '.claude', 'settings.json');
+const CLAUDE_JSON = join(H, '.claude.json');
+const CMD_DIR = join(H, '.claude', 'commands');
+const BIN_DIR = join(H, '.local', 'bin');
+const DOCTOR_SH = join(BASE, 'doctor.sh');
+const PLIST = join(H, 'Library', 'LaunchAgents', 'com.ctxgraph.hydrate.plist');
+const TS = new Date().toISOString().replace(/[:.]/g, '-');
+
+const HOOKS = [
+  { ev: 'UserPromptSubmit', key: 'hooks/inject.mjs', matcher: undefined, timeout: 3, cmd: `node ${join(APP, 'hooks', 'inject.mjs')}` },
+  { ev: 'PostToolUse', key: 'hooks/trim.mjs', matcher: 'Bash|Read|Grep|Glob|WebFetch|mcp__.*', timeout: 2,
+    cmd: `node --disable-warning=ExperimentalWarning ${join(APP, 'hooks', 'trim.mjs')}` },
+  { ev: 'SessionStart', key: 'ctxgraph/doctor.sh', matcher: undefined, timeout: 15, cmd: `${DOCTOR_SH} --quiet --heal` },
+];
+const MCP_ENTRY = { type: 'stdio', command: 'node', args: [join(APP, 'mcp', 'ctxgraph_mcp.mjs')], env: {} };
+
+const out = [];
+const step = (name, state, detail = '') => out.push({ name, state, detail });
+const act = (fn) => { if (!DRY) fn(); };
+
+function readJson(p) {
+  if (!existsSync(p)) return { json: {}, raw: null, indent: 2 };
+  const raw = readFileSync(p, 'utf8');
+  const m = raw.match(/\n( +|\t)"/);
+  return { json: JSON.parse(raw), raw, indent: m ? m[1] : 2 };
+}
+// backup, then write via temp file + rename so a crash never leaves a half-written config
+function writeJson(p, json, doc) {
+  if (doc.raw !== null) copyFileSync(p, `${p}.bak-ctxgraph-install-${TS}`);
+  mkdirSync(dirname(p), { recursive: true });
+  const tmp = `${p}.ctxgraph-tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(json, null, doc.indent) + (doc.raw === null || doc.raw.endsWith('\n') ? '\n' : ''));
+  renameSync(tmp, p);
+}
+const hookCmds = (json) => Object.entries(json.hooks || {}).flatMap(([ev, groups]) =>
+  (groups || []).flatMap((g) => (g.hooks || []).map((h) => ({ ev, cmd: h.command || '' }))));
+const ours = (cmd, key) => cmd.includes(key) && cmd.includes('ctxgraph');
+
+function doctorShBody() {
+  return `#!/bin/sh
+# Bootstrap for the SessionStart health check. Lives OUTSIDE app/ on purpose:
+# if app/ is what went missing, a checker inside app/ cannot report or repair it.
+for D in "$HOME/.claude/ctxgraph/app/bin/ctxgraph-doctor" "\${CTXGRAPH_SRC:-${SRC}}/bin/ctxgraph-doctor"; do
+  [ -f "$D" ] && exec node "$D" "$@"
+done
+echo "[ctxgraph-doctor] FAIL — no ctxgraph install found (looked in ~/.claude/ctxgraph/app and the install checkout)."
+echo "Memory recall and tool-result trimming are OFF. This is NOT \\"no relevant memory\\"."
+exit 0
+`;
+}
+
+// ---------------------------------------------------------------- install
+function install() {
+  // 1. data dir + app sync
+  if (!existsSync(BASE)) { act(() => mkdirSync(BASE, { recursive: true })); step('data dir', 'created', BASE); }
+  else step('data dir', 'present', BASE);
+  if (NOSYNC) step('app sync', 'skipped_no_sync', 'left app/ as is');
+  else if (SRC === APP) step('app sync', 'skipped_running_from_app', APP);
+  else {
+    const r = DRY ? { status: 0 } : spawnSync('rsync', ['-a', '--delete', '--exclude', '.git', `${SRC}/`, `${APP}/`], { encoding: 'utf8' });
+    if (r.error || r.status !== 0) { step('app sync', 'failed', String((r.error && r.error.message) || r.stderr).trim()); }
+    else { act(() => { try { for (const f of readdirSync(join(APP, 'bin'))) chmodSync(join(APP, 'bin', f), 0o755); } catch { /* ignore */ } }); step('app sync', DRY ? 'would_rsync' : 'synced', `${SRC} -> ${APP}`); }
+  }
+
+  // 2. symlink bin/* into ~/.local/bin (only to targets that exist; never replace a file we did not make)
+  let linked = 0, same = 0; const notes = [];
+  for (const f of readdirSync(join(SRC, 'bin')).filter((n) => !n.endsWith('.mjs'))) {
+    const target = join(APP, 'bin', f), link = join(BIN_DIR, f);
+    const willExist = existsSync(target) || (DRY && !NOSYNC && SRC !== APP);
+    if (!willExist) { notes.push(`${f}:target_missing`); continue; }
+    let st = null; try { st = lstatSync(link); } catch { /* absent */ }
+    if (!st) { act(() => { mkdirSync(BIN_DIR, { recursive: true }); symlinkSync(target, link); }); linked++; notes.push(`${f}:link`); }
+    else if (st.isSymbolicLink() && readlinkSync(link) === target) same++;
+    else notes.push(`${f}:left_alone(exists, not our symlink)`);
+  }
+  step('bin symlinks', linked ? (DRY ? 'would_link' : 'linked') : 'present', `${linked} new, ${same} already correct${notes.length ? '; ' + notes.join(', ') : ''}`);
+  if (!(process.env.PATH || '').split(':').includes(BIN_DIR)) step('PATH', 'warn_not_on_path', `${BIN_DIR} is not on PATH; add: export PATH="$HOME/.local/bin:$PATH"`);
+
+  // 3. doctor.sh bootstrap (outside app/)
+  if (existsSync(DOCTOR_SH)) step('doctor.sh', 'present', DOCTOR_SH);
+  else { act(() => { writeFileSync(DOCTOR_SH, doctorShBody()); chmodSync(DOCTOR_SH, 0o755); }); step('doctor.sh', DRY ? 'would_create' : 'created', DOCTOR_SH); }
+
+  // 4. hooks in settings.json
+  try {
+    const doc = readJson(SETTINGS); const s = doc.json;
+    const cmds = hookCmds(s); const added = [];
+    for (const h of HOOKS) {
+      if (cmds.some((c) => c.ev === h.ev && ours(c.cmd, h.key))) continue;
+      ((s.hooks ||= {})[h.ev] ||= []).push({ ...(h.matcher ? { matcher: h.matcher } : {}), hooks: [{ type: 'command', command: h.cmd, timeout: h.timeout }] });
+      added.push(`${h.ev}:${h.key}`);
+    }
+    if (added.length) { act(() => writeJson(SETTINGS, s, doc)); step('hooks', DRY ? 'would_add' : 'added', added.join(', ')); }
+    else step('hooks', 'present', 'inject, trim, SessionStart doctor all registered');
+  } catch (e) { step('hooks', 'failed', `${SETTINGS}: ${e.message}`); }
+
+  // 5. MCP server in ~/.claude.json
+  try {
+    const doc = readJson(CLAUDE_JSON); const d = doc.json;
+    if ((d.mcpServers || {}).ctxgraph) step('mcp server', 'present', 'ctxgraph');
+    else { (d.mcpServers ||= {}).ctxgraph = MCP_ENTRY; act(() => writeJson(CLAUDE_JSON, d, doc)); step('mcp server', DRY ? 'would_add' : 'added', MCP_ENTRY.args[0]); }
+  } catch (e) { step('mcp server', 'failed', `${CLAUDE_JSON}: ${e.message}`); }
+
+  // 6. DB from schema.sql (CREATE ... IF NOT EXISTS; opening an existing DB is a no-op)
+  if (existsSync(DB)) step('graph.db', 'present', DB);
+  else if (DRY) step('graph.db', 'would_create', DB);
+  else {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '-e',
+      `import(${JSON.stringify(join(SRC, 'lib', 'graph.mjs'))}).then(g=>{g.open();g.close()})`], { encoding: 'utf8', env: { ...process.env, CTXGRAPH_DB: DB } });
+    step('graph.db', r.status === 0 ? 'created' : 'failed', r.status === 0 ? DB : String(r.stderr).trim().split('\n')[0]);
+  }
+
+  // 7. slash commands
+  const cdir = join(SRC, 'commands');
+  if (!existsSync(cdir)) step('slash commands', 'source_absent', cdir);
+  else {
+    let n = 0, same = 0;
+    for (const f of readdirSync(cdir).filter((x) => x.endsWith('.md'))) {
+      const dest = join(CMD_DIR, f), body = readFileSync(join(cdir, f));
+      if (existsSync(dest)) {
+        if (readFileSync(dest).equals(body)) { same++; continue; }
+        act(() => copyFileSync(dest, `${dest}.bak-ctxgraph-install-${TS}`));
+      }
+      act(() => { mkdirSync(CMD_DIR, { recursive: true }); writeFileSync(dest, body); }); n++;
+    }
+    step('slash commands', n ? (DRY ? 'would_install' : 'installed') : 'present', `${n} written, ${same} already current -> ${CMD_DIR}`);
+  }
+
+  // 8. launchd hydrator (owned by ops/; never reimplemented here)
+  const inst = join(SRC, 'ops', 'install-launchd.sh');
+  if (process.platform !== 'darwin') step('launchd hydrator', 'not_macos', 'no launchd on this platform; run ctxgraph-hydrate from cron/systemd');
+  else if (process.env.CTXGRAPH_INSTALL_SKIP_LAUNCHD) step('launchd hydrator', 'skipped_by_env', 'CTXGRAPH_INSTALL_SKIP_LAUNCHD set')
+  else if (!existsSync(inst)) step('launchd hydrator', 'script_absent', `${inst} not found — hydrator not scheduled`);
+  else if (existsSync(PLIST) && launchdLoaded()) step('launchd hydrator', 'already_loaded', PLIST);
+  else if (DRY) step('launchd hydrator', 'would_install', inst);
+  else {
+    const r = spawnSync('sh', [inst], { encoding: 'utf8', env: { ...process.env, CTXGRAPH_APP: APP } });
+    step('launchd hydrator', r.status === 0 ? 'installed' : 'failed', (r.status === 0 ? r.stdout : r.stdout + r.stderr).trim().split('\n').pop());
+  }
+}
+
+function launchdLoaded() {
+  try { execFileSync('launchctl', ['list', 'com.ctxgraph.hydrate'], { stdio: 'pipe', timeout: 5000 }); return true; } catch { return false; }
+}
+
+// -------------------------------------------------------------- uninstall
+function uninstall() {
+  try {
+    const doc = readJson(SETTINGS); const s = doc.json; let removed = 0;
+    for (const [ev, groups] of Object.entries(s.hooks || {})) {
+      for (const g of groups) {
+        const before = (g.hooks || []).length;
+        g.hooks = (g.hooks || []).filter((h) => !HOOKS.some((k) => k.ev === ev && ours(h.command || '', k.key)));
+        removed += before - g.hooks.length;
+      }
+      s.hooks[ev] = groups.filter((g) => (g.hooks || []).length);
+      if (!s.hooks[ev].length) delete s.hooks[ev];
+    }
+    if (s.hooks && !Object.keys(s.hooks).length) delete s.hooks;
+    if (removed) { act(() => writeJson(SETTINGS, s, doc)); step('hooks', DRY ? 'would_remove' : 'removed', `${removed} entries`); }
+    else step('hooks', 'absent', 'nothing to remove');
+  } catch (e) { step('hooks', 'failed', e.message); }
+  try {
+    const doc = readJson(CLAUDE_JSON); const m = (doc.json.mcpServers || {}).ctxgraph;
+    if (m && JSON.stringify(m).includes('ctxgraph_mcp.mjs')) { delete doc.json.mcpServers.ctxgraph; act(() => writeJson(CLAUDE_JSON, doc.json, doc)); step('mcp server', DRY ? 'would_remove' : 'removed', 'ctxgraph'); }
+    else step('mcp server', m ? 'left_alone' : 'absent', m ? 'entry is not ours' : '');
+  } catch (e) { step('mcp server', 'failed', e.message); }
+  let gone = 0;
+  try {
+    for (const f of readdirSync(BIN_DIR)) {
+      const l = join(BIN_DIR, f);
+      if (lstatSync(l).isSymbolicLink() && readlinkSync(l).startsWith(APP + '/')) { act(() => unlinkSync(l)); gone++; }
+    }
+  } catch { /* no bin dir */ }
+  step('bin symlinks', gone ? (DRY ? 'would_remove' : 'removed') : 'absent', `${gone} symlinks into ${APP}`);
+  const cdir = join(SRC, 'commands'); let c = 0;
+  if (existsSync(cdir)) for (const f of readdirSync(cdir).filter((x) => x.endsWith('.md'))) {
+    const dest = join(CMD_DIR, f);
+    if (existsSync(dest) && readFileSync(dest).equals(readFileSync(join(cdir, f)))) { act(() => unlinkSync(dest)); c++; }
+  }
+  step('slash commands', c ? (DRY ? 'would_remove' : 'removed') : 'absent', `${c} unmodified ctx-* commands`);
+  if (existsSync(PLIST) && !process.env.CTXGRAPH_INSTALL_SKIP_LAUNCHD) {
+    const inst = join(SRC, 'ops', 'install-launchd.sh');
+    if (!existsSync(inst)) step('launchd hydrator', 'script_absent', `plist left at ${PLIST}`);
+    else if (DRY) step('launchd hydrator', 'would_remove', PLIST);
+    else { const r = spawnSync('sh', [inst, '--uninstall'], { encoding: 'utf8' }); step('launchd hydrator', r.status === 0 ? 'removed' : 'failed', r.stdout.trim()); }
+  } else step('launchd hydrator', 'absent', '');
+  step('kept', 'not_deleted', `graph.db and all data remain in ${BASE} (app/ and doctor.sh also kept); delete that directory yourself if you want it gone`);
+}
+
+if (UNINSTALL) uninstall(); else install();
+
+console.log(`ctxgraph-install${UNINSTALL ? ' --uninstall' : ''}${DRY ? ' --dry-run' : ''}  (source ${SRC})`);
+for (const o of out) console.log(`  ${o.name.padEnd(17)} ${o.state.padEnd(22)} ${o.detail}`);
+if (DRY) console.log('\n(dry run: nothing was changed)');
+else if (!UNINSTALL) {
+  console.log('\n--- ctxgraph-doctor ---');
+  const d = join(APP, 'bin', 'ctxgraph-doctor');
+  const r = spawnSync('node', [existsSync(d) ? d : join(SRC, 'bin', 'ctxgraph-doctor')], { encoding: 'utf8', timeout: 30000 });
+  process.stdout.write(r.stdout || ''); process.stderr.write(r.stderr || '');
+}
+process.exit(out.some((o) => o.state === 'failed') ? 1 : 0);
