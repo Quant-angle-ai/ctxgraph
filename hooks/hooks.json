@@ -1,12 +1,40 @@
 {
-  "description": "ctxgraph: recall injection per prompt, oversize tool-result trimming",
+  "description": "ctxgraph: recall injection per prompt and per subagent, oversize tool-result trimming",
   "hooks": {
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/inject.mjs\"", "timeout": 3 } ] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/inject.mjs\"",
+            "timeout": 3
+          }
+        ]
+      }
     ],
     "PostToolUse": [
-      { "matcher": "Bash|Read|Grep|Glob|WebFetch|mcp__.*",
-        "hooks": [ { "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${CLAUDE_PLUGIN_ROOT}/hooks/trim.mjs\"", "timeout": 2 } ] }
+      {
+        "matcher": "Bash|Read|Grep|Glob|WebFetch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=ExperimentalWarning \"${CLAUDE_PLUGIN_ROOT}/hooks/trim.mjs\"",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=ExperimentalWarning \"${CLAUDE_PLUGIN_ROOT}/hooks/subagent.mjs\"",
+            "timeout": 3
+          }
+        ]
+      }
     ]
   }
 }

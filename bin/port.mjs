@@ -40,6 +40,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { loadPortConfig, expand, anyOf, re as mkRe, encodeCwd } from '../lib/portconfig.mjs';
 import { detectProject, canonicalProjectForDir } from '../lib/project.mjs';
+import { classify as classifyError, errorNodeParts, normText, MASKED_FAILURE, DISPLAY_CMD } from '../lib/errsig.mjs';
 
 const HOME = os.homedir();
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -111,10 +112,33 @@ async function loadGraph() {
     ed = (e) => g.addEdge({ ...e, meta: JSON.stringify(e.meta) });
     closeFn = () => g.close?.();
   }
-  let inTx = false;
-  const begin = () => { if (!inTx && db?.exec) { db.exec('BEGIN'); inTx = true; } };
-  const commit = () => { if (inTx) { db.exec('COMMIT'); inTx = false; } };
-  return { db, up, ed, begin, commit, close: () => { commit(); closeFn(); } };
+  // Take the write lock UP FRONT with BEGIN IMMEDIATE. A plain (deferred) BEGIN acquires nothing
+  // and upgrades on the first write; in WAL that upgrade is refused instantly with SQLITE_BUSY and
+  // busy_timeout is not honoured, so a concurrent writer killed the whole ingest (measured: deferred
+  // fails at 0ms, immediate waits the full busy_timeout). Waiting for a lock we hold is correct;
+  // discovering the collision after the fact is not.
+  // The write lock is taken LAZILY, around actual writes only, and released on a bounded burst.
+  // Two things made the old code fatal rather than slow:
+  //   * a plain (deferred) BEGIN acquires nothing and upgrades on its first write; in WAL that
+  //     upgrade is refused INSTANTLY with SQLITE_BUSY and busy_timeout is not honoured at all
+  //     (measured on the real graph: deferred fails at 0ms, BEGIN IMMEDIATE waits the full budget).
+  //   * the transaction was opened per source STEP, so the lock was also held across the long
+  //     write-free stretches — a watermark scan skips unchanged files without a single write, and
+  //     git/transcript parsing runs between writes. Nothing else could write for tens of seconds.
+  // So: begin() only arms a transaction; the first write opens it; a burst bounded by count and by
+  // elapsed time closes it. A real hold, kept short, instead of a collision discovered afterwards.
+  let want = false, inTx = false, sinceCommit = 0, heldSince = 0;
+  const BATCH = Math.max(1, +opt('batch', 200));
+  const HOLD_MS = Math.max(50, +opt('max-hold-ms', 1000));
+  const openTx = () => { if (want && !inTx && db?.exec) { db.exec('BEGIN IMMEDIATE'); inTx = true; sinceCommit = 0; heldSince = Date.now(); } };
+  const closeTx = () => { if (inTx) { db.exec('COMMIT'); inTx = false; sinceCommit = 0; } };
+  const begin = () => { want = true; };
+  const commit = () => { closeTx(); want = false; };
+  const tick = () => { if (inTx && (++sinceCommit >= BATCH || Date.now() - heldSince >= HOLD_MS)) closeTx(); };
+  const upRaw = up, edRaw = ed;
+  up = (n) => { openTx(); const a = upRaw(n); tick(); return a; };
+  ed = (e) => { openTx(); const r = edRaw(e); tick(); return r; };
+  return { db, up, ed, begin, commit, tick, close: () => { commit(); closeFn(); } };
 }
 
 const stats = { src: {}, kind: {}, edges: 0, skippedPersonal: 0 };
@@ -273,64 +297,69 @@ function portGit() {
   }
 }
 
-// ---------- causal edges (error --fixed_by--> fix) ----------
-// Evidence-only. A link is written ONLY when the fix itself carries evidence about the error:
-//   R1 signature-quote : the fix body quotes the error's normalized signature (exception/errno token + >=24 chars of message),
-//                        the signature matches at most 2 fix nodes (else ambiguous -> rejected), same project, and the fix is not
-//                        older than the error's session.        confidence 0.9 (sig >= 60 chars) / 0.75
-//   R2 file+token      : the error text names a file the fix commit touched (path-suffix match, generic names excluded) AND the
-//                        error and the commit text share a rare identifier (>=8 chars), same project, commit dated within
-//                        [error session start, error session end + 14d].   confidence 0.55
+// ---------- causal edges (error --fixed_by--> fix, error --caused_by--> finding) ----------
+// Evidence-only. A link is written ONLY when the other node itself carries evidence about THIS error's signature:
+//   R1 signature-quote : a fix's text contains the error's normalised message (>= 20 chars, >= 2 non-stopword words) and its
+//                        error class or file; the quote matches at most 2 fix nodes (else ambiguous -> rejected); same
+//                        project; the fix is not older than the earliest session that hit the error.   conf 0.9 / 0.75
+//   R2 file+token      : the signature names a file the fix commit touched (basename match, generic names excluded) AND the
+//                        commit text shares a rare identifier (>= 8 chars) with the error message, same project, commit dated
+//                        within [session start, session end + 14d] of a session that hit the error.      conf 0.55 (weak)
+//   R3 root-cause-quote: a finding that states a cause ("root cause", "caused by", "turns out") AND quotes the error
+//                        message -> error --caused_by--> finding.  An assistant claim, unverified.       conf 0.6
 // NEVER used: same-session proximity. Everything else is counted as a rejection by reason, and no edge is written.
 const GENERIC_FILE = /^(index|main|app|utils?|config|settings|package|readme|test|__init__|setup|server|client|types?|models?|route|routes|page|layout)\.[a-z0-9]+$/i;
-const HARNESS_NOISE = /requires? approval|<tool_use_error>|^Blocked:|Commands that change directories|The user doesn't want|was rejected|Path does not exist|Exit code \d+\s*$/i;
-const NOISE_SIG = /requires approval|permission|multiple operations|user doesn't want|tool use was rejected|no such file or directory$/i;
-const normSig = (t) => t.toLowerCase().replace(/\/[^\s'"`:)]+/g, '<p>').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
-function errSignature(body) {
-  const m = /\b([A-Z][A-Za-z]{2,}(?:Error|Exception)|E[A-Z]{3,}|ERR_[A-Z_]+|Traceback|fatal)\b[:\s]/.exec(body); if (!m) return null;
-  const sig = normSig(body.slice(m.index, m.index + 160)).split(/\s+(?:at|in|from|on|file)\s+<p>|\s+<p>/)[0].replace(/[\s:,.;]+$/, '').slice(0, 110); // drop the location tail: it is where the error happened, not what it was
-  return sig.length >= 24 + m[1].length && !NOISE_SIG.test(sig) ? sig : null;
-}
 const rareTokens = (t) => new Set((String(t).match(/[A-Za-z_][A-Za-z0-9_]{7,}/g) || []).map((x) => x.toLowerCase()));
+const STOPW = new Set('the and for with that this from are was not but you all any can use error failed failure exception unknown unexpected invalid object type value none null undefined'.split(' '));
+const distinctWords = (m) => new Set((String(m).toLowerCase().match(/[a-z_][a-z0-9_]{2,}/g) || []).filter((w) => !STOPW.has(w)));
 function portCausal() {
-  cur = 'causal'; const db = G.db; const R = { fixed_by: 0, rejected: {}, candidates: 0 };
+  cur = 'causal'; const db = G.db; const R = { fixed_by: 0, caused_by: 0, rejected: {}, candidates: 0, errors_considered: 0 };
   const rej = (why) => { R.rejected[why] = (R.rejected[why] || 0) + 1; };
   const sessMeta = new Map(); // session uuid -> [startMs, endMs]
   for (const r of db.prepare("SELECT id, meta FROM node WHERE kind='session'").all()) { try { const m = JSON.parse(r.meta) || {}; if (m.start) sessMeta.set(r.id.slice(8), [Date.parse(m.start), Date.parse(m.end || m.start)]); } catch {} }
-  const fixes = db.prepare("SELECT id, project, title, body, meta FROM node WHERE kind='fix'").all().map((f) => {
-    let m = {}; try { m = JSON.parse(f.meta) || {}; } catch {}
-    const t = Date.parse(m.date || m.ts || ''); const text = normSig(`${f.title}\n${f.body}`);
-    return { ...f, t, text, tokens: rareTokens(`${f.title} ${f.body}`), git: f.id.startsWith('fix:git-') };
-  });
+  const prep = (f) => { let m = {}; try { m = JSON.parse(f.meta) || {}; } catch {} return { ...f, m, t: Date.parse(m.date || m.ts || ''), text: normText(`${f.title}\n${f.body}`), tokens: rareTokens(`${f.title} ${f.body}`) }; };
+  const fixes = db.prepare("SELECT id, project, title, body, meta FROM node WHERE kind='fix'").all().map((f) => ({ ...prep(f), git: f.id.startsWith('fix:git-') }));
+  const causes = db.prepare("SELECT id, project, title, body, meta FROM node WHERE kind='finding'").all().map(prep).filter((f) => f.m.has_root_cause);
   const files = new Map(); // fix id -> touched paths (git fixes: fix --about--> file:<proj>/<path>)
   for (const r of db.prepare("SELECT e.src, n.title FROM edge e JOIN node n ON n.id=e.dst WHERE e.rel='about' AND e.src LIKE 'fix:git-%' AND n.kind='file'").all()) (files.get(r.src) || files.set(r.src, []).get(r.src)).push(r.title);
-  for (const er of db.prepare("SELECT id, project, body, source FROM node WHERE kind='error'").all()) {
-    if (HARNESS_NOISE.test(er.body)) { rej('harness-noise-not-a-real-failure'); continue; }
-    const sig = errSignature(er.body);
-    const sid = (/([0-9a-f-]{36})\.jsonl:/.exec(er.source || '') || [])[1]; const sw = sessMeta.get(sid);
+  const sessOf = db.prepare("SELECT src FROM edge WHERE dst=? AND rel='about' AND src LIKE 'session:%'");
+  for (const er of db.prepare("SELECT id, project, meta FROM node WHERE kind='error'").all()) {
+    R.errors_considered++;
+    let sg = null, emeta = {}; try { emeta = JSON.parse(er.meta) || {}; sg = emeta.signature || null; } catch {}
+    const ranIn = `${emeta.command_head || ''} ${emeta.example || ''}`.toLowerCase(); // where the failing command ran: a session's project key is its launch dir, not always the repo it worked in
+    if (!sg) { rej('error-has-no-structured-signature'); continue; }
+    const wins = sessOf.all(er.id).map((x) => sessMeta.get(x.src.slice(8))).filter(Boolean);
+    const tMin = wins.length ? Math.min(...wins.map((w) => w[0])) : NaN;
+    const msg = String(sg.message || '').toLowerCase(); const dw = distinctWords(msg);
+    const quotable = msg.length >= 20 && dw.size >= 2;
     const links = new Map();
-    if (sig) {
-      const key = sig.slice(0, 80); const hits = fixes.filter((f) => f.text.includes(key));
-      if (hits.length > 2) rej('ambiguous-signature'); else for (const f of hits) {
+    const quote = (arr, rule, rel, conf) => {
+      if (!quotable) return;
+      const hits = arr.filter((f) => f.text.includes(msg) && (f.text.includes(String(sg.error_class).toLowerCase()) || (sg.file && f.text.includes(String(sg.file).toLowerCase()))));
+      if (hits.length > 2) { rej('ambiguous-quote'); return; }
+      for (const f of hits) {
         R.candidates++;
         if (f.project !== er.project) { rej('different-project'); continue; }
         if (!Number.isFinite(f.t)) { rej('fix-has-no-timestamp'); continue; }
-        if (sw && f.t < sw[0]) { rej('fix-predates-error-session'); continue; }
-        links.set(f.id, { rule: 'signature-quote', confidence: sig.length >= 60 ? 0.9 : 0.75, evidence: `fix text quotes error signature: ${key}` });
+        if (Number.isFinite(tMin) && f.t < tMin) { rej('fix-predates-error-session'); continue; }
+        links.set(f.id + '|' + rel, { rel, id: f.id, rule, confidence: msg.length >= 40 ? conf : Math.min(conf, 0.75), evidence: `text quotes the error message "${msg.slice(0, 70)}" with its ${f.text.includes(String(sg.error_class).toLowerCase()) ? 'class ' + sg.error_class : 'file ' + sg.file}` });
       }
-    } else rej('error-has-no-distinctive-signature');
-    const paths = [...new Set(er.body.match(/[\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z0-9]{1,6}|\b[\w-]{8,}\.[a-z]{1,4}\b/g) || [])].filter((x) => !GENERIC_FILE.test(path.basename(x)));
-    const et = rareTokens(er.body);
-    if (paths.length && sw) for (const f of fixes) {
-      if (!f.git || links.has(f.id) || f.project !== er.project) continue;
-      const fl = files.get(f.id) || []; const hit = paths.find((p) => fl.some((x) => x === p || x.endsWith('/' + p) || p.endsWith('/' + x)));
+    };
+    if (!quotable) rej('message-too-short-or-generic-to-quote');
+    quote(fixes, 'signature-quote', 'fixed_by', 0.9);
+    quote(causes, 'root-cause-quote', 'caused_by', 0.6);
+    const hitFile = sg.file && !GENERIC_FILE.test(sg.file) ? sg.file : null;
+    if (hitFile && wins.length) for (const f of fixes) {
+      if (!f.git || links.has(f.id + '|fixed_by')) continue;
+      if (f.project !== er.project && !ranIn.includes('/' + String(f.project).toLowerCase())) continue; // cross-project only when the failing command's own text names the fix's repo
+      const fl = files.get(f.id) || []; const hit = fl.find((x) => path.basename(x) === hitFile);
       if (!hit) continue; R.candidates++;
-      if (!(f.t >= sw[0] && f.t <= sw[1] + 14 * 864e5)) { rej('file-match-outside-time-window'); continue; }
-      const shared = [...et].filter((t) => f.tokens.has(t) && !hit.toLowerCase().includes(t));
+      if (!wins.some((w) => f.t >= w[0] && f.t <= w[1] + 14 * 864e5)) { rej('file-match-outside-time-window'); continue; }
+      const shared = [...rareTokens(sg.message)].filter((t) => f.tokens.has(t) && !hit.toLowerCase().includes(t));
       if (!shared.length) { rej('file-match-without-shared-identifier'); continue; }
-      links.set(f.id, { rule: 'file+token', confidence: 0.55, evidence: `commit touched ${hit}; shared identifier(s): ${shared.slice(0, 3).join(', ')}` });
+      links.set(f.id + '|fixed_by', { rel: 'fixed_by', id: f.id, rule: 'file+token', confidence: 0.55, evidence: `commit touched ${hit}; shared identifier(s): ${shared.slice(0, 3).join(', ')}` });
     }
-    for (const [fid, l] of links) { edge(er.id, fid, 'fixed_by', l.confidence, { rule: l.rule, confidence: l.confidence, evidence: l.evidence, note: 'evidence-linked; session proximity is NOT used' }); R.fixed_by++; }
+    for (const l of links.values()) { edge(er.id, l.id, l.rel, l.confidence, { rule: l.rule, confidence: l.confidence, evidence: l.evidence, strength: l.confidence >= 0.75 ? 'quoted' : 'weak', note: 'evidence-linked; session proximity is NOT used' }); R[l.rel]++; }
   }
   stats.causal = R;
 }
@@ -340,7 +369,6 @@ const ROOT = /\b(root cause|the (?:bug|problem|issue|culprit) (?:was|is)|caused 
 const FIXED = /\b(fixed|the fix|patched|resolved|now works|corrected)\b/i;
 const VERIFY = /\b(tests? pass(?:ed|es)?|all pass|verified|confirmed|HTTP 200|returns? 200|0 failures|green|PASS)\b/;
 const DIRECT = /\b(always|never|from now on|must|don'?t|do not|stop |I want|make sure|remember|rule:)\b/i;
-const NOISE_ERR = /doesn'?t want to proceed|Request interrupted|tool use was rejected|STOP what you are doing|hook/i;
 const state = (() => { try { return JSON.parse(fs.readFileSync(DB + '.port-state.json', 'utf8')); } catch { return { files: {}, llm: {} }; } })();
 const saveState = () => { if (DRY) return; const t = DB + '.port-state.json.tmp'; fs.writeFileSync(t, JSON.stringify(state)); fs.renameSync(t, DB + '.port-state.json'); };
 
@@ -378,7 +406,7 @@ async function portTranscript(fp, dirName) {
   const pslug = slug(proj); const pid = project(proj);
   const rl = readline.createInterface({ input: fs.createReadStream(fp), crlfDelay: Infinity });
   let n = 0, firstUser = '', lastAsst = '', userN = 0, asstN = 0, toolN = 0, resBytes = 0, errN = 0, t0 = null, t1 = null, cwd = '', branch = '';
-  const files = new Map(), agents = new Set(), seenText = new Set(); let nFind = 0, nUser = 0, nErr = 0;
+  const files = new Map(), agents = new Set(), seenText = new Set(); let nFind = 0, nUser = 0, nErr = 0, nNoise = 0; const toolUse = new Map();
   for await (const line of rl) {
     n++; if (line.length < 20) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
@@ -388,10 +416,17 @@ async function portTranscript(fp, dirName) {
     if (o.type === 'user') {
       if (Array.isArray(c)) for (const b of c) if (b.type === 'tool_result') {
         const body = typeof b.content === 'string' ? b.content : JSON.stringify(b.content ?? ''); resBytes += body.length;
-        if (b.is_error && nErr < 15 && !NOISE_ERR.test(body)) {
-          const t = redact(body.replace(/\s+/g, ' ').trim()).slice(0, 260); if (t.length < 15) continue;
-          const key = t.replace(/\d+/g, '#').replace(/\/[^\s]*\//g, '/.../').slice(0, 160);
-          const id = `error:${h8(key)}`; node({ id, kind: 'error', project: pslug, title: cap(t, 100), body: t, meta: { pointer: 'tool_result is_error; raw output not stored' }, source: `${fp}:${n}` });
+        // Error capture contract (lib/errsig.mjs): classify the FULL result (a traceback's decisive line is at its end),
+        // store only real failures that yield a signature, and count everything else in ingest_noise by named class.
+        const tu = toolUse.get(b.tool_use_id) || {}; const cmd = String(tu.cmd || '');
+        let cl = null;
+        if (b.is_error) cl = classifyError(body, { command: cmd });
+        else if (tu.name === 'Bash' && body.length < 400000 && MASKED_FAILURE.test(body) && !DISPLAY_CMD.test(cmd)) { cl = classifyError(body, { command: cmd }); cl = cl.real ? { ...cl, masked: true } : null; } // exit code swallowed by `| tail` / `|| true`
+        if (cl && !cl.real) { if (nNoise++ < 50 && !DRY) G.db.prepare('INSERT OR IGNORE INTO ingest_noise(key,class,project,sample,source,first_at) VALUES(?,?,?,?,?,?)').run(h8(`${fp}:${n}`), cl.class, pslug, redact(body.replace(/\s+/g, ' ').trim()).slice(0, 200), `${fp}:${n}`, o.timestamp || null); }
+        else if (cl && nErr < 25) {
+          const sg = cl.signature; const { title, body: eb } = errorNodeParts(sg); const id = `error:${h8(sg.key)}`;
+          const full = body.replace(/\s+/g, ' ').trim(); const ex = redact(full.length > 400 ? full.slice(0, 140) + ' ... ' + full.slice(-200) : full);
+          node({ id, kind: 'error', project: pslug, title: cap(redact(title), 140), body: redact(eb), meta: { signature: sg, class: cl.class, example: ex, command_head: redact(cmd.replace(/\s+/g, ' ').slice(0, 80)), exit_code: (/^Exit code (\d+)/.exec(body) || [])[1] ?? null, ...(cl.masked ? { exit_masked: true } : {}), pointer: 'tool_result; raw output not stored' }, source: `${fp}:${n}` });
           edge(sessId, id, 'about'); edge(id, pid, 'in_project'); nErr++; errN++;
         }
       }
@@ -411,7 +446,7 @@ async function portTranscript(fp, dirName) {
       asstN++;
       for (const b of c) {
         if (b.type === 'tool_use') {
-          toolN++; const fpth = b.input?.file_path;
+          toolN++; const fpth = b.input?.file_path; if (b.id && toolUse.size < 4000) toolUse.set(b.id, { name: b.name, cmd: b.name === 'Bash' ? String(b.input?.command || '').slice(0, 400) : '' });
           if (fpth && /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(b.name) && files.size < 40 && !files.has(fpth)) files.set(fpth, n);
           if (/^(Agent|Task)$/.test(b.name) && b.input?.subagent_type) agents.add(String(b.input.subagent_type));
         } else if (b.type === 'text' && b.text) {

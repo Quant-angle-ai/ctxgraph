@@ -1,28 +1,30 @@
-#!/bin/sh
-# Copyright 2026 Quantangle
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# Embed every un-embedded node, tolerating transient Ollama 500s under host load.
-LOG="$HOME/.claude/ctxgraph/embed-backfill.log"
-fail=0
-while :; do
-  out=$(ctxgraph embed --limit 150 2>/dev/null | tail -1)
-  echo "$(date -u +%FT%TZ) $out" >> "$LOG"
-  pend=$(printf '%s' "$out" | sed -n 's/.*"pending_after":\([0-9]*\).*/\1/p')
-  case "$out" in
-    *'"state":"available"'*) fail=0 ;;
-    *) fail=$((fail+1)); [ "$fail" -ge 12 ] && { echo "$(date -u +%FT%TZ) giving up after 12 consecutive failures — NOT 'done'" >> "$LOG"; exit 1; }; sleep $((fail*20)); continue ;;
-  esac
-  [ -n "$pend" ] && [ "$pend" -eq 0 ] && { echo "$(date -u +%FT%TZ) complete: 0 pending" >> "$LOG"; exit 0; }
-  sleep 2
-done
+#!/usr/bin/env node
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-backfill - drain the embedding backlog politely. Safe to run from a timer; resumable; never loops on failure.
+//   ctxgraph-backfill [--max-seconds 300] [--max 2000] [--batch 10] [--min-free-mb 1024] [--status]
+// Embeds nodes in value order (errors, fixes, decisions, rules ... sessions, file paths last). One probe, then small throttled
+// batches; the first failure arms a persistent cooldown (<data>/embed-state.json) and the run stops. A later run during the
+// cooldown exits immediately with state=deferred. Exit 0 always except a hard crash: "deferred" and "unavailable" are states, not faults.
+import * as g from '../lib/graph.mjs';
+import { drain, statePath } from '../lib/embedgate.mjs';
+import { readJson } from '../lib/hydrate.mjs';
+
+const argv = process.argv.slice(2);
+const opt = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] ? +argv[i + 1] : d; };
+const db = g.open();
+const byKind = () => Object.fromEntries(db.prepare('SELECT kind, count(*) n, sum(id IN (SELECT node_id FROM embedding WHERE model=?)) e FROM node GROUP BY kind').all(g.EMBED_MODEL).map((r) => [r.kind, `${r.e}/${r.n}`]));
+if (argv.includes('--status')) { console.log(JSON.stringify({ breaker: readJson(statePath(), {}), coverage_by_kind: byKind() })); process.exit(0); }
+const r = await drain(g, { deadlineMs: Date.now() + opt('max-seconds', 300) * 1000, max: opt('max', 2000), batch: opt('batch', 10), minFreeMb: opt('min-free-mb', 1024) });
+console.log(JSON.stringify({ ...r, coverage_by_kind: byKind() }));

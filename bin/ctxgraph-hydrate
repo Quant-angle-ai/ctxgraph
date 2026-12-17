@@ -14,7 +14,7 @@
 // limitations under the License.
 // ctxgraph-hydrate — incremental, idempotent, bounded, load-aware hydration of the graph. Safe on a timer.
 //   ctxgraph-hydrate [--max-seconds 120] [--max-nodes 5000] [--max-load 30] [--min-free-mb 512]
-//                    [--embed-limit 200] [--no-embed] [--db PATH] [--quiet]
+//                    [--embed-limit 200] (embedding is gated by memory floor + breaker + probe, not load; --max-load is accepted but unused) [--no-embed] [--db PATH] [--quiet]
 // Watermark = per source file: absolute path -> "<bytes>:<mtime-ms>" (bin/port.mjs state, stored beside the DB as
 //   <db>.port-state.json), plus the last git-scan time in hydrate-state.json. Unchanged files cost one stat().
 // Idempotence: node id is stable and node.hash = sha256(title+body); addNode() returns 'unchanged' for a re-seen node.
@@ -39,6 +39,17 @@ const QUIET = flag('quiet');
 const T0 = Date.now();
 fs.mkdirSync(DIR, { recursive: true });
 const log = (m) => { if (!QUIET) console.error(`[hydrate] ${m}`); };
+
+// A crashed child's LAST lines are the stack tail and the runtime banner ("}", "", "Node.js v24.14.1"),
+// which names no cause at all. Keep the line that does: the thrown Error, plus any state tag after it.
+const whyItDied = (stderr) => {
+  const lines = String(stderr || '').trim().split('\n').map((l) => l.trimEnd()).filter(Boolean);
+  if (!lines.length) return 'no stderr captured';
+  const i = lines.findIndex((l) => /^[A-Za-z_$][\w$]*(Error|Exception)\b.*:/.test(l));
+  if (i < 0) return lines.filter((l) => !/^Node\.js v/.test(l)).slice(-3).join(' | ') || 'no cause in stderr';
+  const tag = lines.slice(i).find((l) => /^\s*state:/.test(l)); // GraphError carries the named state
+  return [lines[i], tag && tag.trim()].filter(Boolean).join(' ').slice(0, 300);
+};
 
 const prev = readJson(statusPath());
 const errors = [];
@@ -77,17 +88,31 @@ try { before = await nodeCount(); keysBefore = await projectKeys(); } catch (e) 
 
 // 1. ingest via bin/port.mjs (cwd-independent sources: memory dirs, standing orders, graphify, git, transcripts)
 const gitSince = hstate.git_scanned_at ? new Date(Date.parse(hstate.git_scanned_at) - 86400000).toISOString() : null; // 1-day overlap; ids make it idempotent
+// Ingest is I/O-bound, so a loaded host makes it SLOWER rather than more harmful.
+// Scale its budget with load instead of killing it on a fixed wall clock, and
+// record a load-induced kill as deferred_load, not failed: "too busy to finish"
+// is a different state from "crashed", and collapsing the two hides real faults.
+const ingestLoad5 = load5();
+const loadFactor = Math.min(4, Math.max(1, ingestLoad5 / Math.max(1, MAX_LOAD)));
+const ingestBudgetS = Math.round(MAX_S * loadFactor);
+let ingestKilledByClock = false;
 const scanStart = new Date().toISOString();
 const args = [path.join(HERE, 'port.mjs'), '--db', DB, '--all', '--mem-all', '--only', 'memory,standing,graphify,git,transcripts,causal',
-  '--max-nodes', String(MAX_NODES), '--deadline', String(T0 + MAX_S * 1000), ...(gitSince ? ['--git-since', gitSince] : [])];
+  '--max-nodes', String(MAX_NODES), '--deadline', String(T0 + ingestBudgetS * 1000), ...(gitSince ? ['--git-since', gitSince] : [])];
 const ingest = await new Promise((resolve) => {
-  const c = spawn(process.execPath, args, { cwd: os.homedir(), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CTXGRAPH_DB: DB } });
+  // Background ingest can afford to WAIT for the write lock; a per-prompt hook cannot, so only this
+  // child gets the long busy_timeout. Without it a single concurrent writer aborts the whole run.
+  const c = spawn(process.execPath, args, { cwd: os.homedir(), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CTXGRAPH_DB: DB, CTXGRAPH_BUSY_MS: process.env.CTXGRAPH_BUSY_MS || '30000' } });
   let out = '', err = ''; c.stdout.on('data', (b) => { out += b; }); c.stderr.on('data', (b) => { err = (err + b).slice(-4000); });
-  const kill = setTimeout(() => { errors.push(`ingest exceeded hard limit ${MAX_S + 30}s; killed`); c.kill('SIGTERM'); }, (MAX_S + 30) * 1000);
+  const kill = setTimeout(() => {
+    ingestKilledByClock = true;
+    errors.push(`ingest exceeded ${ingestBudgetS + 30}s (budget ${MAX_S}s x load factor ${loadFactor.toFixed(1)}, load5 ${ingestLoad5.toFixed(1)}); killed`);
+    c.kill('SIGTERM');
+  }, (ingestBudgetS + 30) * 1000);
   c.on('close', (code) => { clearTimeout(kill); resolve({ code, out, err }); });
 });
 let rep = null; try { rep = JSON.parse(ingest.out); } catch { /* reported below */ }
-if (ingest.code !== 0 || !rep) { errors.push(`ingest exit ${ingest.code}: ${ingest.err.trim().split('\n').slice(-3).join(' | ')}`); }
+if (ingest.code !== 0 || !rep) { errors.push(`ingest exit ${ingest.code}: ${whyItDied(ingest.err)}`); }
 else {
   run.ingest_verified = true;
   run.processed = rep.new_or_updated_nodes;
@@ -106,24 +131,18 @@ let embedState = 'skipped_no_embed';
 if (!flag('no-embed') && run.ingest_verified) {
   const l5 = load5(), mem = availableMemMB();
   run.detail.load5 = +l5.toFixed(1); run.detail.free_mb = mem;
-  if (l5 > MAX_LOAD) embedState = `deferred_load (load5 ${l5.toFixed(1)} > ${MAX_LOAD})`;
-  else if (mem < MIN_FREE) embedState = `deferred_load (free ${mem}MB < ${MIN_FREE}MB)`;
-  else {
-    try {
-      const g = await import(pathToFileURL(path.join(HERE, '..', 'lib', 'graph.mjs')).href);
-      process.env.CTXGRAPH_DB = DB; g.open(DB);
-      let r = { embedded: 0, pending_after: null, state: 'available' };
-      while (r.embedded < EMBED_LIMIT && Date.now() - T0 < MAX_S * 1000) { // small chunks so the --max-seconds budget holds
-        const c = await g.embedPending({ limit: Math.min(20, EMBED_LIMIT - r.embedded) });
-        r = { ...c, embedded: r.embedded + c.embedded };
-        if (c.state !== 'available' || c.pending_after === 0 || c.embedded === 0) break;
-      }
-      g.close();
-      run.processed += r.embedded; run.detail.embed = r;
-      embedState = r.state === 'available' ? (r.pending_after > 0 ? `backlog ${r.pending_after}` : 'complete') : `unavailable (${r.reason || 'unknown'})`;
-      if (r.state !== 'available') errors.push(`embedding ${embedState}`);
-    } catch (e) { embedState = 'error'; errors.push(`embedding error: ${e.message}`); }
-  }
+  // Evidence-based gate (lib/embedgate.mjs): memory floor + persistent breaker + one probe + throttled batches.
+  // A fixed load ceiling never opens on a host that always runs far above its core count, so it never drained.
+  try {
+    const g = await import(pathToFileURL(path.join(HERE, '..', 'lib', 'graph.mjs')).href);
+    const { drain } = await import(pathToFileURL(path.join(HERE, '..', 'lib', 'embedgate.mjs')).href);
+    process.env.CTXGRAPH_DB = DB; g.open(DB);
+    const r = await drain(g, { deadlineMs: T0 + MAX_S * 1000, max: EMBED_LIMIT, minFreeMb: MIN_FREE });
+    g.close();
+    run.processed += r.embedded; run.detail.embed = r;
+    embedState = r.state === 'deferred' ? `deferred_load (${r.reason})` : r.state === 'drained' ? 'complete' : r.state === 'partial' ? `backlog ${r.pending_after}` : `unavailable (${r.reason || 'unknown'})`;
+    if (r.state === 'unavailable') errors.push(`embedding ${embedState}`);
+  } catch (e) { embedState = 'error'; errors.push(`embedding error: ${e.message}`); }
 }
 run.detail.embedding = embedState;
 
@@ -136,7 +155,11 @@ try {
   if (rep && rep.project_keys_unresolved) run.detail.project_keys_unresolved = rep.project_keys_unresolved;
   if (keysAfter - keysBefore > MAX_NEW_KEYS) errors.push(`PROJECT-KEY SPRAWL: this run added ${keysAfter - keysBefore} distinct project keys (limit ${MAX_NEW_KEYS}); run scripts/normalize-projects.mjs and check worktreePatterns`);
 } catch (e) { errors.push(`project-key count failed: ${e.message}`); }
-if (!run.ingest_verified || errors.some((e) => e.startsWith('PROJECT-KEY SPRAWL'))) run.state = 'failed';
+// A clock kill under load is deferral, not failure: the next run picks up from the
+// watermark. Sprawl or an unverified ingest that was NOT clock-killed is a real fault.
+if (errors.some((e) => e.startsWith('PROJECT-KEY SPRAWL'))) run.state = 'failed';
+else if (!run.ingest_verified && ingestKilledByClock) run.state = 'deferred_load';
+else if (!run.ingest_verified) run.state = 'failed';
 else if (embedState.startsWith('deferred_load') && !errors.length) run.state = 'deferred_load';
 else if (errors.length || embedState.startsWith('backlog')) run.state = 'partial';
 else run.state = 'ok';

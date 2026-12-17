@@ -50,6 +50,8 @@ const HOOKS = [
   { ev: 'UserPromptSubmit', key: 'hooks/inject.mjs', matcher: undefined, timeout: 3, cmd: `node ${join(APP, 'hooks', 'inject.mjs')}` },
   { ev: 'PostToolUse', key: 'hooks/trim.mjs', matcher: 'Bash|Read|Grep|Glob|WebFetch|mcp__.*', timeout: 2,
     cmd: `node --disable-warning=ExperimentalWarning ${join(APP, 'hooks', 'trim.mjs')}` },
+  { ev: 'PreToolUse', key: 'hooks/subagent.mjs', matcher: 'Agent|Task', timeout: 3,
+    cmd: `node --disable-warning=ExperimentalWarning ${join(APP, 'hooks', 'subagent.mjs')}` },
   { ev: 'SessionStart', key: 'ctxgraph/doctor.sh', matcher: undefined, timeout: 15, cmd: `${DOCTOR_SH} --quiet --heal` },
 ];
 const MCP_ENTRY = { type: 'stdio', command: 'node', args: [join(APP, 'mcp', 'ctxgraph_mcp.mjs')], env: {} };

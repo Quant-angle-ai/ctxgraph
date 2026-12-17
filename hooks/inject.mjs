@@ -18,12 +18,14 @@ import { appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { detectProject } from '../lib/project.mjs';
+import { resolveIncoming, projectKeyCounts } from '../lib/project.mjs';
+import { loadPortConfig, re as mkRe } from '../lib/portconfig.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BUDGET = Math.max(100, parseInt(process.env.CTXGRAPH_BUDGET || '1500', 10) || 1500);
 const FLOOR = parseFloat(process.env.CTXGRAPH_FLOOR || '0.35');
 const HARD_MS = parseInt(process.env.CTXGRAPH_HOOK_TIMEOUT_MS || '800', 10);
+const XFLOOR = Math.min(0.95, FLOOR + 0.15); // cross-project recall (project unresolved) must clear a higher bar
 const LOG = join(homedir(), '.claude', 'ctxgraph', 'hook.log');
 const tok = (s) => Math.max(1, Math.ceil(String(s).length / 4));
 
@@ -58,11 +60,20 @@ async function main() {
   const prompt = String(inp.prompt ?? '').trim();
   const qt = terms(prompt);
   if (prompt.length < 12 || prompt.startsWith('/') || qt.length === 0) return out('');
-  const project = detectProject(inp.cwd);
-  const head = `[ctxgraph project=${project}`;
   let g;
   try { g = await import(pathToFileURL(join(HERE, '..', 'lib', 'graph.mjs')).href); }
-  catch (e) { log(`graph load failed: ${e.message}`); return out(`${head} state=unavailable] memory tool is broken (graph module failed to load); this is NOT "no relevant memory".`); }
+  catch (e) { log(`graph load failed: ${e.message}`); return out(`[ctxgraph project=? state=unavailable] memory tool is broken (graph module failed to load); this is NOT "no relevant memory".`); }
+  let res = { project: null, how: 'unresolved' };
+  try {
+    const cfg = loadPortConfig().cfg;
+    const rules = (cfg.cwdRules || []).map((r) => ({ re: mkRe(r.match), project: r.project })).filter((r) => r.re && r.project);
+    const patterns = (cfg.worktreePatterns || []).map((w) => ({ re: mkRe(w.match), group: w.group ?? 1 })).filter((w) => w.re);
+    res = resolveIncoming(inp.cwd, { keys: projectKeyCounts(g.open()), rules, patterns });
+  } catch (e) { log(`resolve failed: ${e.message}`); res = { project: basename(inp.cwd || '') || 'unknown', how: 'unresolved' }; }
+  const project = res.project;
+  const via = res.how === 'direct' ? '' : ` via=${res.how}`;
+  const head = `[ctxgraph project=${project}${via}`;
+  const where = `cwd=…/${basename(inp.cwd || '')} how=${res.how}`;
 
   const room = BUDGET - 60; // header + write-back hint overhead is inside the budget
   let r = await Promise.race([
@@ -76,10 +87,21 @@ async function main() {
     log(`recall ${r.state}: ${r.error}`);
     return out(`${head} state=${r.state}] memory DB unavailable (${scrub(r.error).slice(0, 120)}); this is NOT "no relevant memory". Proceed without it.`);
   }
-  if (r.project_state === 'unknown_project') { log(`unknown project ${project}`); return out(`${head} state=unknown_project] nothing stored for this project yet; use ctx_note to record decisions/findings.`); }
+  if (r.project_state === 'unknown_project') {
+    // Project could not be mapped to any stored key. Widen scope ONLY with a higher floor, keyword-only, every line tagged with its real project, header keeps state=unknown_project.
+    const x = await g.recall(prompt, { budget_tokens: room, forceFtsOnly: true });
+    const xneed = Math.min(3, qt.length);
+    const xkeep = (x.items || []).filter((it) => it.score >= XFLOOR && qt.filter((w) => (it.title + ' ' + it.text).toLowerCase().includes(w)).length >= xneed).slice(0, 4);
+    const xlines = xkeep.map((it) => scrub(`- [${it.project || '?'}] ${it.kind}:${it.title} — ${it.text}`.replace(/\s+/g, ' ')).slice(0, 600));
+    log(`unknown project ${project} ${where} cross=${xlines.length}`);
+    const xhead = `${head} state=unknown_project scope=cross-project embeddings=skipped`;
+    const xblock = xlines.length ? `${xhead} items=${xlines.length}]\nproject could not be resolved; these come from OTHER projects (tagged) and may not apply.\n${xlines.join('\n')}` : '';
+    if (xblock && tok(xblock) <= BUDGET) return out(xblock);
+    return out(`${head} state=unknown_project] nothing stored for this project yet; use ctx_note to record decisions/findings.`);
+  }
   if (!r.items.length && r.omitted?.count === 0) {
     // graph exists for project but nothing matched: silence beats noise
-    log(`no match project=${project} ${Date.now() - t0}ms`); return out('');
+    log(`no match project=${project} how=${res.how} ${Date.now() - t0}ms`); return out('');
   }
   const need = Math.min(2, qt.length);
   const keep = r.items.filter((it) => {
@@ -103,7 +125,7 @@ async function main() {
   if (!lines.length) return out('');
   const block = `${head}${state}${emb} items=${lines.length}]\n${lines.join('\n')}\n${tail}`;
   const total = tok(block);
-  log(`injected items=${lines.length} tokens=${total}/${BUDGET} project=${project} ${Date.now() - t0}ms`);
+  log(`injected items=${lines.length} tokens=${total}/${BUDGET} project=${project} how=${res.how} ${Date.now() - t0}ms`);
   return out(total <= BUDGET ? block : '');
 }
 

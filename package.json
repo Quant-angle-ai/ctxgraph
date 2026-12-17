@@ -16,6 +16,7 @@
     "ctxgraph": "bin/ctxgraph",
     "ctxgraph-profile": "bin/ctxgraph-profile",
     "ctxgraph-waste": "bin/ctxgraph-waste",
+    "ctxgraph-score": "bin/ctxgraph-score",
     "ctxgraph-doctor": "bin/ctxgraph-doctor",
     "ctxgraph-sync": "bin/ctxgraph-sync",
     "ctxgraph-install": "bin/ctxgraph-install",

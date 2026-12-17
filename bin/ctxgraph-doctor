@@ -74,6 +74,11 @@ function heal() {
       s.hooks.PostToolUse.push({ matcher: 'Bash|Read|Grep|Glob|WebFetch|mcp__.*', hooks: [{ type: 'command', command: `node --disable-warning=ExperimentalWarning ${join(APP, 'hooks', 'trim.mjs')}`, timeout: 2 }] });
       changed = true;
     }
+    if (!cmds.includes('subagent.mjs')) {
+      (s.hooks ||= {}).PreToolUse ||= [];
+      s.hooks.PreToolUse.push({ matcher: 'Agent|Task', hooks: [{ type: 'command', command: `node ${join(APP, 'hooks', 'subagent.mjs')}`, timeout: 4 }] });
+      changed = true;
+    }
     if (changed) {
       writeFileSync(sp + '.bak-doctor-heal', readFileSync(sp));
       writeFileSync(sp, JSON.stringify(s, null, 2));
@@ -104,7 +109,7 @@ else line('fail', 'app missing', `${APP} — run ctxgraph-sync`);
 try {
   const s = JSON.parse(readFileSync(join(H, '.claude', 'settings.json'), 'utf8'));
   const all = Object.entries(s.hooks || {}).flatMap(([ev, groups]) =>
-    groups.flatMap((g) => (g.hooks || []).map((h) => ({ ev, cmd: h.command || '', to: h.timeout })))
+    groups.flatMap((g) => (g.hooks || []).map((h) => ({ ev, cmd: h.command || '', to: h.timeout, matcher: g.matcher || '' })))
   );
   const inj = all.find((h) => h.cmd.includes('inject.mjs'));
   const trim = all.find((h) => h.cmd.includes('trim.mjs'));
@@ -112,6 +117,21 @@ try {
     if (!h) line('fail', nm, 'not registered in ~/.claude/settings.json');
     else if (!h.cmd.includes(APP)) line('warn', nm, `points outside the stable app: ${h.cmd}`);
     else line('ok', nm, `timeout ${h.to}s`);
+  }
+  // 2b. subagent recall (PreToolUse on Agent|Task). A subagent inherits none of the parent's context,
+  // so a lost hook costs every delegated task its memory and costs it SILENTLY — nothing errors, recall
+  // is simply absent. Registration alone is not enough: the file the command points at must exist too,
+  // or the hook fails open on every spawn.
+  {
+    const nm = 'subagent recall hook (PreToolUse)';
+    const sub = all.find((h) => h.cmd.includes('subagent.mjs'));
+    const subFile = join(APP, 'hooks', 'subagent.mjs');
+    if (!sub) line('fail', nm, 'not registered in ~/.claude/settings.json — subagents start with no memory');
+    else if (!existsSync(subFile)) line('fail', nm, `registered but ${subFile} is MISSING — run ctxgraph-sync`);
+    else if (sub.ev !== 'PreToolUse') line('fail', nm, `registered on ${sub.ev}, not PreToolUse — it cannot inject into tool input`);
+    else if (!/Agent|Task/.test(sub.matcher)) line('fail', nm, `matcher '${sub.matcher || '(none)'}' does not cover Agent|Task — it will never fire for a subagent`);
+    else if (!sub.cmd.includes(APP)) line('warn', nm, `points outside the stable app: ${sub.cmd}`);
+    else line('ok', nm, `matcher ${sub.matcher}, timeout ${sub.to}s`);
   }
   const env = s.env || {};
   line('ok', 'hook budget', `CTXGRAPH_HOOK_TIMEOUT_MS=${env.CTXGRAPH_HOOK_TIMEOUT_MS || '800 (default)'}`);
@@ -184,6 +204,26 @@ try {
   execFileSync('curl', ['-sf', '-m', '2', 'http://127.0.0.1:11434/api/tags'], { stdio: 'pipe' });
   line('ok', 'ollama :11434', 'reachable (semantic recall available)');
 } catch { line('warn', 'ollama :11434', 'unreachable — recall falls back to keyword-only, which still works'); }
+
+// 7. last task-scorecard run (cheap: reads one small file written by `ctxgraph-score`; absent = nothing to say, never an error)
+try {
+  const sc = JSON.parse(readFileSync(join(H, '.claude', 'ctxgraph', 'score-summary.json'), 'utf8'));
+  const d = Math.max(0, Math.round((Date.now() - Date.parse(sc.at)) / 864e5));
+  line('ok', 'task scorecard', `${sc.total - sc.counts.ungraded} of ${sc.total} tasks graded, ${Math.round(sc.ungraded_share * 100)}% ungraded (run ${d}d ago; \`ctxgraph-score\`)`);
+} catch { /* never run, or unreadable: stay silent */ }
+
+// Claude-usage ceiling (owner's spend control): the guard must be able to READ a fresh meter. Missing/stale/invalid = usage_unknown = discretionary Claude blocked.
+// Path is owner-specific: CLAUDEGUARD_PATH or `claudeGuardPath` in port.config.json. Neither set = no guard in use = check skipped.
+let GUARD = process.env.CLAUDEGUARD_PATH || '';
+if (!GUARD) { try { GUARD = String(JSON.parse(readFileSync(join(H, '.claude', 'ctxgraph', 'port.config.json'), 'utf8')).claudeGuardPath || '').replace(/^~(?=$|\/)/, H); } catch { /* no config */ } }
+if (GUARD) try {
+  if (!existsSync(GUARD)) throw new Error(`${GUARD} not found`);
+  const g = JSON.parse(execFileSync(process.execPath, [GUARD, 'doctor'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString());
+  if (g.state === 'usage_unknown' && g.override) line('unknown', 'claude usage ceiling', 'usage_unknown but owner OVERRIDE active (expires <=24h) — Claude calls are NOT gated');
+  else if (g.state === 'usage_unknown') line('unknown', 'claude usage ceiling', `usage_unknown — discretionary Claude calls BLOCKED (fail-closed); no fresh meter: ${String(g.detail).slice(0, 160)}. Owner override: node ${GUARD} override <hours<=24>`);
+  else if (g.over) line('fail', 'claude usage ceiling', `usage ${g.pct}% >= hard ceiling ${g.ceiling}% — Claude calls BLOCKED`);
+  else line('ok', 'claude usage ceiling', `meter fresh, usage ${g.pct}% < ${g.ceiling}% hard ceiling`);
+} catch (e) { line('unknown', 'claude usage ceiling', `could not query claudeguard: ${e.message}`); }
 
 if (QUIET) {
   // Silence is the healthy case: a SessionStart hook must cost nothing when all is well.

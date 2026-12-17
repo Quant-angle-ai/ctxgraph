@@ -103,6 +103,8 @@ or in `~/.claude.json`:
 }
 ```
 
+**What counts as an `error` node.** Only a real failure with a matchable signature: an error class (exception name, TS/Rust code, errno, test-runner failure, command-not-found, npm code) plus a normalised message and a file(:line) where present (`lib/errsig.mjs`, tested in `test/errsig.test.mjs`). Permission prompts, `tool_use_error`, path-does-not-exist, MCP transport timeouts, exploratory `ls`/`grep` misses and signature-less non-zero exits are counted by named class in the `ingest_noise` table and never become nodes. Failures whose exit code was swallowed (`cmd | tail`) are captured when the output carries a strong marker. `scripts/reclassify-errors.mjs` and `scripts/rescan-errors.mjs` apply the rule to history (both back up first, both idempotent). `fixed_by` / `caused_by` edges are written only on quoted-signature or file+identifier evidence, with the rule and confidence in `meta`; session proximity is never used.
+
 Tools: `ctx_recall` (search within a token budget), `ctx_note` (write a decision/finding/fix/learning back; deduplicated by kind+title), `ctx_stats` (counts, embedding coverage, Ollama state). Read-only query tools, each capped by `budget_tokens` and returning terse lines with a named `state=`: `ctx_error` (seen this error before? linked fix), `ctx_file` (history of a path), `ctx_why` (decision trail, superseded ones marked), `ctx_timeline`, `ctx_project`, `ctx_related`.
 
 ## CLI
@@ -119,9 +121,10 @@ All output is JSON (`--pretty` to indent).
 | `ctxgraph gc [--apply] [--older-than-days N] [--kinds a,b]` | Remove orphan edges/embeddings and optionally expired nodes. Dry run unless `--apply`. |
 | `ctxgraph-profile list\|show\|add\|edit\|pin\|unpin\|disable\|enable\|promote\|demote\|resolve\|render\|seed\|learn` | Per-project standing-instruction profiles with provenance; learned rules always carry evidence node ids. |
 | `ctxgraph-waste [--days N] [--since ISO] [--until ISO] [--threshold N] [--top N] [--json] [--dir DIR]` | Scans `~/.claude/projects/*/*.jsonl` transcripts and reports where tokens went (oversize results, repeated reads). |
+| `ctxgraph-score [TARGET] [--since D] [--until D] [--json] [--md\|--html [--out FILE]] [--names]` | Grades completed work from recorded evidence only (see below). Read-only on the graph. |
 | `ctxgraph-doctor` | Checks that the app is installed, both hooks and the MCP server are registered, the graph opens, recall is landing (from `hook.log`), and Ollama is reachable. Exits non-zero on failure. |
 | `ctxgraph-sync` | Copies the checkout to `~/.claude/ctxgraph/app` with `rsync --delete`. |
-| `ctxgraph-backfill` | Loops `ctxgraph embed` until nothing is pending, tolerating transient Ollama errors; gives up (and says so) after 12 consecutive failures. Logs to `~/.claude/ctxgraph/embed-backfill.log`. |
+| `ctxgraph-backfill` | Drains the embedding backlog politely: memory floor, one probe, small throttled batches in value order (errors, fixes, decisions first), stops at the first failure and arms a persistent exponential cooldown (`embed-state.json`) so a timer cannot hammer a struggling Ollama. Resumable; `--status` shows the breaker and per-kind coverage. |
 
 ## Data model
 
@@ -154,3 +157,19 @@ Secret values are removed before anything is written: every node write passes th
 ## License
 
 Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 Quantangle.
+
+## ctxgraph-score: grading from evidence
+
+`ctxgraph-score` grades a task (one Claude Code session, with its sub-agent transcripts) using only facts it can check in the graph or in the session transcript. It never grades from a model's opinion of its own work or from a commit message. Anything it cannot determine is `unknown`, and a task with a required input missing is `ungraded` with the reason printed. Expect most tasks to be ungraded.
+
+| grade | meaning |
+|---|---|
+| A | a test, typecheck or build ran after the last code edit with a recorded passing result; no cap below applies |
+| B | verified, but capped: edits came after the passing run, or under half the files were re-touched by later sessions, or stated follow-ups remain open |
+| C | unverified or unsettled: code was edited and no passing verification is on record, or half or more of the files were re-touched later. Says nothing about whether the change is good |
+| D | the last recorded test/typecheck/build after the final edit failed with no later pass. Only a recorded failure produces D |
+| ungraded | no transcript, no code edits recorded, or (for A/B) the rework window has not elapsed |
+
+Inputs shown for every grade: **verified** (recorded runs and their results; syntax-only checks and lint do not count), **evidenced** (a text-pattern heuristic on the final message, compared with recorded runs; no claim is `unknown`), **reworked** (later sessions touching the same files within 14 days, `--window N` to change; this graph has no `supersedes`/`fixed_by` edges, and if they exist they are used first; overlap is an upper bound and can lower a task to C but never to D), **complete** (last TodoWrite state, else follow-up wording), and **cost** (tokens and turns from usage records; shown, never graded; long sessions hold several tasks, so cost is session-level).
+
+Sharing: `--md` / `--html` write a self-contained report with no paths, commands, task titles or secrets, and project names replaced by `project-1..N` (`--names` opts in to real names). Terms from `~/.claude/ctxgraph/private-terms.txt` (read at run time, never stored in source) are masked, and a final leak check refuses to write a file that still contains a path, secret, email, private term or project name. `--json --redact` applies the same redaction to machine output. The tool writes only `score-cache.json` and `score-summary.json` next to the graph; it adds no graph nodes. `ctxgraph-doctor` shows a one-line summary from `score-summary.json` when one exists and prints nothing for it otherwise.

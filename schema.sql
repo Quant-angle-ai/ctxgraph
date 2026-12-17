@@ -19,3 +19,8 @@ CREATE TRIGGER IF NOT EXISTS node_au AFTER UPDATE ON node BEGIN
   INSERT INTO node_fts(rowid,title,body) VALUES(new.rowid,new.title,new.body); END;
 CREATE TABLE IF NOT EXISTS embedding(
   node_id TEXT NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(node_id,model));
+-- Harness / tool-protocol noise and signature-less failures: counted by named class, never stored as `error` nodes.
+-- One row per occurrence (key = hash of its transcript pointer) so re-ingest is idempotent.
+CREATE TABLE IF NOT EXISTS ingest_noise(
+  key TEXT PRIMARY KEY, class TEXT NOT NULL, project TEXT, sample TEXT, source TEXT, first_at TEXT, legacy_node TEXT, legacy_meta TEXT);
+CREATE INDEX IF NOT EXISTS ingest_noise_class ON ingest_noise(class);

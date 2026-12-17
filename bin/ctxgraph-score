@@ -1,0 +1,217 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+// Copyright 2026 Quantangle
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// ctxgraph-score: grade completed work from recorded evidence only. READ-ONLY on the graph.
+// Writes only two small files beside it (score-cache.json, score-summary.json); never a graph node.
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, writeFileSync, existsSync, statSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { SCALE, REWORK_WINDOW_DAYS, GRADES, loadGraphIndex, reworkFor, gradeTask, analyzeTranscript, summarize, transcriptFiles, sourcePath, makeRedactor, loadTerms, redactSecrets } from '../lib/score.mjs';
+
+const argv = process.argv.slice(2), F = {}, pos = [];
+for (let i = 0; i < argv.length; i++) {
+  if (!argv[i].startsWith('--')) { pos.push(argv[i]); continue; }
+  const k = argv[i].slice(2), n = argv[i + 1];
+  if (['json', 'html', 'md', 'names', 'all', 'no-cache', 'no-write', 'redact', 'help', 'verbose'].includes(k) || n === undefined || n.startsWith('--')) F[k] = true; else { F[k] = n; i++; }
+}
+if (F.help || argv.includes('-h')) {
+  console.log(`ctxgraph-score [TARGET] [--since D] [--until D] [--days N] [--project P] [--session ID]
+  TARGET   project name, or a session id (prefix ok). Default: every task in the graph.
+  --json   machine output (local; add --redact to apply the share redaction)
+  --md | --html [--out FILE]   shareable report. NO paths/commands/titles/secrets; project names become project-1..N
+  --names  (share only) opt in to real project names
+  --limit N  tasks listed (default 12; text only)   --all  list every task   --verbose  show every input
+  --no-cache  re-read every transcript   --no-write  do not write score-cache/summary files   --window DAYS (rework window, default ${REWORK_WINDOW_DAYS})
+Grades: A B C D ungraded. "ungraded" is the expected answer when evidence is missing; the reason is always printed.`);
+  process.exit(0);
+}
+const H = homedir(), DIR = process.env.CTXGRAPH_SCORE_DIR || join(H, '.claude', 'ctxgraph');
+const DB = F.db || process.env.CTXGRAPH_DB || join(DIR, 'graph.db');
+const TERMS = process.env.CTXGRAPH_PRIVATE_TERMS || join(DIR, 'private-terms.txt');
+const WINDOW = +F.window || REWORK_WINDOW_DAYS;
+const SHARE = !!(F.html || F.md || F.redact);
+const NAMES = !!F.names;
+if (F.names && !(F.html || F.md || F.redact)) { console.error('--names only applies to --html/--md/--redact output'); process.exit(2); }
+if (F.html && F.md) { console.error('choose one of --html / --md'); process.exit(2); }
+
+let db;
+try { db = new DatabaseSync(DB, { readOnly: true }); } catch (e) { console.error(`cannot open graph (${DB}): ${e.message}`); process.exit(2); }
+const idx = loadGraphIndex(db);
+
+// ---- scope ----
+let sess = [...idx.sessions.values()].sort((a, b) => a.start - b.start);
+const target = F.session || F.project || pos[0];
+const scope = { target: null, since: null, until: null };
+if (target) {
+  const asSession = F.project ? [] : sess.filter((s) => s.id.startsWith('session:' + target) || s.id === target);
+  if (asSession.length && !F.project) { sess = asSession; scope.target = 'session'; }
+  else { sess = sess.filter((s) => s.project === target); scope.target = 'project'; if (!sess.length) { console.error(`no tasks for "${target}" (not a session id prefix or a project in the graph)`); process.exit(2); } }
+}
+const day = (v) => { const t = Date.parse(v); if (!Number.isFinite(t)) { console.error(`bad date: ${v}`); process.exit(2); } return t; };
+if (F.days) { scope.since = Date.now() - (+F.days) * 864e5; }
+if (F.since) scope.since = day(F.since);
+if (F.until) scope.until = day(F.until);
+if (scope.since) sess = sess.filter((s) => s.start >= scope.since);
+if (scope.until) sess = sess.filter((s) => s.start <= scope.until);
+const FULL = !target && !scope.since && !scope.until;
+
+// ---- evidence ----
+const CACHE = join(DIR, 'score-cache.json');
+let cache = { v: 2, entries: {} };
+if (!F['no-cache']) { try { const c = JSON.parse(readFileSync(CACHE, 'utf8')); if (c.v === 2) cache = c; } catch { /* cold */ } }
+const keyOf = (files) => files.map((f) => { try { const s = statSync(f); return `${s.size}:${Math.round(s.mtimeMs)}`; } catch { return 'x'; } }).join('|');
+
+async function factsFor(s) {
+  if (!s.meta.edited_files) return { facts: null, skip: 'graph records no edited files' };   // graph meta counts Edit/Write tool calls
+  const files = transcriptFiles(sourcePath(s.source));
+  if (!files.length) return { facts: null, skip: 'transcript missing' };
+  const k = keyOf(files), hit = cache.entries[s.id];
+  if (hit && hit.key === k) return { facts: hit.facts };
+  try { const facts = summarize(await analyzeTranscript(files)); cache.entries[s.id] = { key: k, facts }; return { facts }; }
+  catch (e) { return { facts: null, skip: `transcript unreadable (${e.code || 'error'})` }; }
+}
+
+const titles = new Map(db.prepare("select id, title from node where kind='session'").all().map((r) => [r.id, r.title]));
+const results = new Array(sess.length);
+let next = 0;
+async function worker() { while (next < sess.length) { const i = next++; const s = sess[i];
+  const { facts, skip } = await factsFor(s);
+  const rw = facts && facts.codeFiles.length ? reworkFor(s, facts.codeFiles, idx, WINDOW, facts.lastEditT) : { state: 'unknown', reason: 'no code files known for this task' };
+  let g = gradeTask(facts, rw, s.meta);
+  if (!facts && skip === 'graph records no edited files') g = { grade: 'ungraded', reason: 'no-code-edits: the graph records no Edit/Write events for this session (chat, research, or shell-only work)', inputs: [] };
+  else if (!facts && skip) g = { grade: 'ungraded', reason: `no-transcript: ${skip}`, inputs: [] };
+  results[i] = { s, g, facts };
+} }
+await Promise.all(Array.from({ length: 4 }, worker));
+if (!F['no-write']) { try { writeFileSync(CACHE, JSON.stringify(cache)); chmodSync(CACHE, 0o600); } catch { /* cache is optional */ } }
+
+// ---- aggregate ----
+const counts = Object.fromEntries(GRADES.map((g) => [g, 0])), reasons = {}, byProj = {};
+for (const r of results) {
+  counts[r.g.grade]++;
+  if (r.g.grade === 'ungraded') { const k = (r.g.reason || '').split(':')[0]; reasons[k] = (reasons[k] || 0) + 1; }
+  byProj[r.s.project] = (byProj[r.s.project] || 0) + 1;
+}
+const axes = {};  // among tasks with code edits: how often each axis was actually determinable
+for (const r of results) for (const x of r.g.inputs) { if (x.graded === false) continue; const a = (axes[x.axis] ||= { known: 0, unknown: 0 }); (/^unknown/.test(x.value) ? a.unknown++ : a.known++); }
+const total = results.length, ungradedShare = total ? counts.ungraded / total : 0;
+if (FULL && !F['no-write']) { try { const p = join(DIR, 'score-summary.json'); writeFileSync(p, JSON.stringify({ at: new Date().toISOString(), total, counts, ungraded_share: +ungradedShare.toFixed(4), window_days: WINDOW })); chmodSync(p, 0o600); } catch { /* optional */ } }
+
+// ---- views (local vs share) ----
+const terms = SHARE ? loadTerms(TERMS) : [];
+const red = makeRedactor({ share: SHARE, terms });
+const projRank = Object.entries(byProj).sort((a, b) => b[1] - a[1]).map(([p]) => p);
+const label = (p) => (!SHARE || NAMES ? redactSecrets(p || 'unknown') : `project-${projRank.indexOf(p) + 1}`);
+const d10 = (t) => (t ? new Date(t).toISOString().slice(0, 10) : 'unknown');
+const sid = (id) => (SHARE ? 't-' + createHash('sha256').update(id).digest('hex').slice(0, 8) : id.slice(8, 16));
+
+function runLine(r) {
+  const base = `${r.kind}: ${r.result || 'no result recorded'}${r.summary ? ` (${r.summary})` : ''} [${r.basis || 'none'}]${r.afterLastEdit ? ' after-last-edit' : ''}`;
+  return SHARE ? base : `${base}  $ ${red(r.cmd).slice(0, 90)}`;
+}
+function view(r) {
+  const inputs = r.g.inputs.map((x) => ({ axis: x.axis, value: red(x.value), basis: red(x.basis), graded: x.graded !== false,
+    runs: x.axis === 'verified' && x.detail ? x.detail.map(runLine).map(red) : [] }));
+  const claim = r.facts && r.facts.claim.testsPass && !SHARE ? ` claim text: "${red(r.facts.claim.testsPass)}"` : '';
+  if (claim) inputs.find((i) => i.axis === 'evidenced').value += ';' + claim;
+  return { id: sid(r.s.id), date: d10(r.s.start), project: label(r.s.project), grade: r.g.grade, reason: r.g.reason ? red(r.g.reason) : null,
+    title: SHARE ? null : red(titles.get(r.s.id) || ''), inputs };
+}
+const order = (a, b) => (GRADES.indexOf(a.g.grade) === 4 ? 1 : 0) - (GRADES.indexOf(b.g.grade) === 4 ? 1 : 0) || b.s.start - a.s.start;
+const listed = [...results].sort(order);
+const LIMIT = F.all ? Infinity : +F.limit || (scope.target === 'session' ? Infinity : 12);
+const shown = listed.slice(0, LIMIT).map(view);
+
+const report = {
+  tool: 'ctxgraph-score', generated: new Date().toISOString().slice(0, 10), shared: SHARE, project_names: SHARE ? (NAMES ? 'real (opt-in)' : 'anonymised') : 'real',
+  rework_window_days: WINDOW, total, counts, axes_among_code_edit_tasks: axes, ungraded_share: +ungradedShare.toFixed(3), ungraded_reasons: reasons,
+  by_project: SHARE && !NAMES ? Object.fromEntries(projRank.map((p, i) => [`project-${i + 1}`, byProj[p]])) : byProj,
+  scale: SCALE.map(([g, d]) => ({ grade: g, meaning: d })),
+  method: [
+    'Task = one Claude Code session (with its sub-agent transcripts). Only sessions that recorded code Edit/Write events can be graded; everything else is ungraded.',
+    'Verified: a test/typecheck/build command in the transcript, with its recorded result, positioned after the last code edit. Syntax-only checks and lint are not counted.',
+    'Evidenced: a text-pattern heuristic on the final assistant message ("tests pass"-style claims) compared against recorded runs. Claim absent = unknown, not good.',
+    `Reworked: no supersedes/fixed_by edges exist in this graph, so rework is file-overlap + recency: later sessions touching the same files within ${WINDOW} days. Upper bound only: fleets of automated agents re-touch the same files without anything being wrong, so overlap can lower a task to C but never to D. Window still open = unknown.`,
+    'Completeness: last TodoWrite state if any, else follow-up wording in the final message. Neither = unknown.',
+    'Cost: tokens and turns from transcript usage records. Shown, never graded (no baseline). Long sessions hold several tasks, so cost is session-level.',
+    'A/B require the rework axis to be known; otherwise the task is ungraded. C and D are best-case grades: unknown axes could only lower them.',
+  ].map(red),
+  tasks: shown, tasks_listed: shown.length,
+};
+if (SHARE) report.tasks.forEach((t) => { delete t.title; });
+
+// ---- renderers ----
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pct = (n) => (total ? `${Math.round((100 * n) / total)}%` : '0%');
+function renderMd() {
+  const L = [`# Task scorecard`, '', `Generated ${report.generated}. ${total} tasks. Project names: ${report.project_names}. Every grade lists the evidence behind it.`, '',
+    '## Distribution', '', '| grade | tasks | share |', '|---|---|---|', ...GRADES.map((g) => `| ${g} | ${counts[g]} | ${pct(counts[g])} |`), '',
+    '## How often each input could be determined (tasks with code edits)', '', ...Object.entries(axes).map(([k, v]) => `- ${k}: known ${v.known}, unknown ${v.unknown}`), '', '## Why tasks are ungraded', '', ...(Object.keys(reasons).length ? Object.entries(reasons).sort((a, b) => b[1] - a[1]).map(([k, v]) => `- ${k}: ${v}`) : ['- none']), '',
+    '## Scale', '', ...SCALE.map(([g, d]) => `- **${g}**: ${d}`), '', '## Method and limits', '', ...report.method.map((m) => `- ${m}`), '', `## Tasks (${shown.length} of ${total})`, ''];
+  for (const t of report.tasks) {
+    L.push(`### ${t.grade === 'ungraded' ? 'ungraded' : 'Grade ' + t.grade}: ${t.id}, ${t.project}, ${t.date}`, '');
+    if (t.grade === 'ungraded') L.push(`ungraded: ${t.reason}`, '');
+    for (const i of t.inputs) { L.push(`- ${i.axis}${i.graded ? '' : ' (not graded)'}: ${i.value}`); for (const r of i.runs) L.push(`  - ${r}`); }
+    L.push('');
+  }
+  return L.join('\n');
+}
+function renderHtml() {
+  const bar = GRADES.map((g) => `<span class="seg g${g}" style="flex:${Math.max(counts[g], 0.0001)}" title="${g}: ${counts[g]}"></span>`).join('');
+  const rows = report.tasks.map((t) => `<section class="task"><h3><span class="chip g${t.grade}">${esc(t.grade)}</span> ${esc(t.id)} <small>${esc(t.project)} &middot; ${esc(t.date)}</small></h3>${t.grade === 'ungraded' ? `<p class="ung">ungraded: ${esc(t.reason)}</p>` : ''}<ul>${t.inputs.map((i) => `<li><b>${esc(i.axis)}</b>${i.graded ? '' : ' <em>(not graded)</em>'}: ${esc(i.value)}${i.runs.length ? `<ul>${i.runs.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</li>`).join('')}</ul></section>`).join('\n');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Task scorecard</title><style>
+body{font:15px/1.5 system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1b1f24}h1,h2{line-height:1.2}h3{margin:.2rem 0}small{color:#57606a;font-weight:400}
+.bar{display:flex;height:18px;border-radius:4px;overflow:hidden;margin:.5rem 0 1rem}.seg.gA{background:#2da44e}.seg.gB{background:#8cc665}.seg.gC{background:#d4a72c}.seg.gD{background:#cf222e}.seg.gungraded{background:#afb8c1}
+.chip{display:inline-block;min-width:1.6em;text-align:center;padding:0 .4em;border-radius:4px;color:#fff;font-weight:700}.chip.gA{background:#2da44e}.chip.gB{background:#6aa84f}.chip.gC{background:#b08800}.chip.gD{background:#cf222e}.chip.gungraded{background:#6e7781}
+.task{border:1px solid #d0d7de;border-radius:6px;padding:.4rem 1rem;margin:.6rem 0}.ung{color:#57606a;margin:.2rem 0}table{border-collapse:collapse}td,th{border:1px solid #d0d7de;padding:.2rem .7rem;text-align:left}code{background:#f6f8fa;padding:0 .2em}li ul{margin:.1rem 0}
+</style></head><body><h1>Task scorecard</h1><p>Generated ${esc(report.generated)}. ${total} tasks. Project names: ${esc(report.project_names)}. Every grade lists the evidence behind it; a grade with no visible basis is shown as <code>ungraded</code>.</p>
+<h2>Distribution</h2><div class="bar">${bar}</div><table><tr><th>grade</th><th>tasks</th><th>share</th></tr>${GRADES.map((g) => `<tr><td>${g}</td><td>${counts[g]}</td><td>${pct(counts[g])}</td></tr>`).join('')}</table>
+<h2>How often each input could be determined</h2><ul>${Object.entries(axes).map(([k, v]) => `<li>${esc(k)}: known ${v.known}, unknown ${v.unknown}</li>`).join('')}</ul>
+<h2>Why tasks are ungraded</h2><ul>${Object.entries(reasons).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<li>${esc(k)}: ${v}</li>`).join('') || '<li>none</li>'}</ul>
+<h2>Scale</h2><ul>${SCALE.map(([g, d]) => `<li><b>${esc(g)}</b>: ${esc(d)}</li>`).join('')}</ul>
+<h2>Method and limits</h2><ul>${report.method.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>
+<h2>Tasks (${shown.length} of ${total})</h2>${rows}</body></html>\n`;
+}
+function renderText() {
+  const L = [`ctxgraph-score  ${total} tasks  scope=${scope.target || (FULL ? 'all' : 'range')}  rework-window=${WINDOW}d`,
+    GRADES.map((g) => `${g}:${counts[g]}`).join('  ') + `   (ungraded ${pct(counts.ungraded)})`];
+  const rs = Object.entries(reasons).sort((a, b) => b[1] - a[1]); if (rs.length) L.push('ungraded because: ' + rs.map(([k, v]) => `${k} ${v}`).join(', '));
+  const ax = Object.entries(axes); if (ax.length) L.push('axes known/unknown among code-edit tasks: ' + ax.map(([k, v]) => `${k} ${v.known}/${v.unknown}`).join('  '));
+  L.push('');
+  for (const t of report.tasks) {
+    L.push(`${t.grade.padEnd(8)} ${t.date} ${t.project.padEnd(18).slice(0, 18)} ${t.id}  ${t.title ? t.title.slice(0, 60) : ''}`);
+    if (t.reason) L.push(`         ungraded: ${t.reason}`);
+    if (!t.reason || F.verbose || scope.target === 'session') for (const i of t.inputs) { L.push(`         ${i.axis.padEnd(9)} ${i.value}`); if (F.verbose || scope.target === 'session') for (const r of i.runs) L.push(`           - ${r}`); }
+  }
+  if (listed.length > shown.length) L.push('', `... ${listed.length - shown.length} more (use --all or --limit N)`);
+  return L.join('\n');
+}
+
+// ---- leak check: a share file that fails is not written ----
+function leaks(text) {
+  const bad = [];
+  if (/\/(?:Users|Volumes|home|private)\/\S/.test(text)) bad.push('absolute path');
+  if (redactSecrets(text) !== text) bad.push('secret pattern');
+  if (EMAILRE.test(text)) bad.push('email');
+  if (!NAMES) { for (const p of projRank) if (p && p.length >= 5 && text.toLowerCase().includes(p.toLowerCase())) bad.push('project name'); for (const t of terms) { t.lastIndex = 0; if (t.test(text)) bad.push('private term'); } }
+  return [...new Set(bad)];
+}
+const EMAILRE = /[\w.+-]+@[\w-]+\.[a-z]{2,}/i;
+
+let out;
+if (F.html) out = renderHtml(); else if (F.md) out = renderMd(); else if (F.json) out = JSON.stringify(report, null, 2) + '\n'; else out = renderText() + '\n';
+if (SHARE) { const b = leaks(out); if (b.length) { console.error(`redaction check FAILED (${b.join(', ')}); nothing written`); process.exit(3); } }
+if (F.out && (F.html || F.md)) { writeFileSync(F.out, out); console.error(`wrote ${F.out} (${out.length} bytes, redaction check passed)`); } else process.stdout.write(out);
